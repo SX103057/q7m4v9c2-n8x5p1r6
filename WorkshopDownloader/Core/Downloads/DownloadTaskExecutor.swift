@@ -62,38 +62,73 @@ protocol DownloadTaskSourceHandler {
 /// Removes only an empty, app-owned child folder directly under Documents/Downloads.
 /// lstat rejects symbolic links and rmdir cannot recursively delete untracked user files.
 enum DownloadOutputDirectoryCleanup {
-    /// Atomically reserves a new, empty per-download folder beneath Downloads.
-    /// Unlike a separate name-check followed by createDirectory, the exclusive mkdir
-    /// prevents a pre-existing or concurrently-created folder from being reused.
-    /// lstat also rejects a symlinked Downloads root.
+    /// Returns true only when lstat identifies a real directory, not a symbolic link.
+    static func isRealDirectory(at url: URL) -> Bool {
+        var metadata = stat()
+        let result = url.path.withCString { Darwin.lstat($0, &metadata) }
+        return result == 0 && (metadata.st_mode & S_IFMT) == S_IFDIR
+    }
+
+    /// Ensures Documents/Downloads is a real directory without following a pre-existing
+    /// symlink. The parent (Documents) must already exist as a real directory.
+    static func ensureDownloadsDirectory(_ downloadsDirectoryURL: URL) throws {
+        let parent = downloadsDirectoryURL.deletingLastPathComponent()
+        guard isRealDirectory(at: parent) else {
+            throw DirectDownloadError.invalidOutputDirectory
+        }
+
+        var rootMetadata = stat()
+        let rootResult = downloadsDirectoryURL.path.withCString {
+            Darwin.lstat($0, &rootMetadata)
+        }
+        if rootResult == 0 {
+            guard (rootMetadata.st_mode & S_IFMT) == S_IFDIR else {
+                throw DirectDownloadError.invalidOutputDirectory
+            }
+            return
+        }
+
+        let rootError = errno
+        guard rootError == ENOENT else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(rootError))
+        }
+
+        // mkdir creates only the final component and never follows a dangling symlink.
+        let createResult = downloadsDirectoryURL.path.withCString {
+            Darwin.mkdir($0, mode_t(0o755))
+        }
+        if createResult == 0 {
+            return
+        }
+
+        let createError = errno
+        if createError == EEXIST, isRealDirectory(at: downloadsDirectoryURL) {
+            // Another task created the real Downloads directory concurrently.
+            return
+        }
+        if createError == EEXIST {
+            throw DirectDownloadError.invalidOutputDirectory
+        }
+        throw NSError(domain: NSPOSIXErrorDomain, code: Int(createError))
+    }
+
+    /// Atomically reserves a unique empty per-download folder. Existing directories,
+    /// files, or symlinks are never reused; collisions receive a random suffix.
     static func createUniqueDirectory(
         baseName: String,
-        under downloadsDirectoryURL: URL,
-        fileManager: FileManager = .default
+        under downloadsDirectoryURL: URL
     ) throws -> (name: String, url: URL) {
         guard !baseName.isEmpty,
               baseName != ".",
               baseName != "..",
-              baseName.utf8.count <= 240,
+              baseName.utf8.count <= 218,
               URL(fileURLWithPath: baseName).lastPathComponent == baseName,
               !baseName.contains("/"),
               !baseName.contains("\\") else {
             throw DirectDownloadError.invalidOutputDirectory
         }
 
-        try fileManager.createDirectory(
-            at: downloadsDirectoryURL,
-            withIntermediateDirectories: true
-        )
-
-        var rootMetadata = stat()
-        let rootResult = downloadsDirectoryURL.path.withCString {
-            Darwin.lstat($0, &rootMetadata)
-        }
-        guard rootResult == 0,
-              (rootMetadata.st_mode & S_IFMT) == S_IFDIR else {
-            throw DirectDownloadError.invalidOutputDirectory
-        }
+        try ensureDownloadsDirectory(downloadsDirectoryURL)
 
         for attempt in 0..<16 {
             let name = attempt == 0
@@ -104,13 +139,13 @@ enum DownloadOutputDirectoryCleanup {
                 isDirectory: true
             )
             // POSIX mkdir is atomic: EEXIST means another entry already owns the name.
-            // Do not use a check-then-create sequence or follow a colliding symlink.
             let result = directory.path.withCString {
                 Darwin.mkdir($0, mode_t(0o755))
             }
             if result == 0 {
                 return (name, directory)
             }
+
             let errorCode = errno
             if errorCode == EEXIST {
                 continue
@@ -121,29 +156,17 @@ enum DownloadOutputDirectoryCleanup {
         throw CocoaError(.fileWriteFileExists)
     }
 
+    /// Removes only the empty directory reserved by this task, directly beneath Downloads.
+    /// lstat rejects symlinks and rmdir cannot recursively delete untracked user files.
     static func removeIfEmpty(
         _ directoryURL: URL,
         under downloadsDirectoryURL: URL
     ) {
         let root = downloadsDirectoryURL.standardizedFileURL
         let directory = directoryURL.standardizedFileURL
-        guard directory.deletingLastPathComponent().path == root.path else {
-            return
-        }
-
-        var rootMetadata = stat()
-        let rootResult = root.path.withCString { Darwin.lstat($0, &rootMetadata) }
-        guard rootResult == 0,
-              (rootMetadata.st_mode & S_IFMT) == S_IFDIR else {
-            return
-        }
-
-        var directoryMetadata = stat()
-        let directoryResult = directory.path.withCString {
-            Darwin.lstat($0, &directoryMetadata)
-        }
-        guard directoryResult == 0,
-              (directoryMetadata.st_mode & S_IFMT) == S_IFDIR else {
+        guard directory.deletingLastPathComponent().path == root.path,
+              isRealDirectory(at: root),
+              isRealDirectory(at: directory) else {
             return
         }
 
@@ -151,7 +174,6 @@ enum DownloadOutputDirectoryCleanup {
         _ = directory.path.withCString { Darwin.rmdir($0) }
     }
 }
-
 /// Executes Steam anonymous tasks. It never accepts records from another source.
 @MainActor
 struct SteamAnonymousDownloadTaskHandler: DownloadTaskSourceHandler {
@@ -221,8 +243,7 @@ struct SteamAnonymousDownloadTaskHandler: DownloadTaskSourceHandler {
             )
             let (outputDirectoryName, outputDirectory) = try DownloadOutputDirectoryCleanup.createUniqueDirectory(
                 baseName: baseDirectoryName,
-                under: downloadsDirectory,
-                fileManager: fileManager
+                under: downloadsDirectory
             )
             let savedURL: URL
             do {
@@ -274,18 +295,12 @@ struct SteamAnonymousDownloadTaskHandler: DownloadTaskSourceHandler {
                 "Downloads",
                 isDirectory: true
             )
-            try fileManager.createDirectory(
-                at: downloadsDirectory,
-                withIntermediateDirectories: true
-            )
-
             let (_, itemDirectory) = try DownloadOutputDirectoryCleanup.createUniqueDirectory(
                 baseName: WorkshopOutputDirectoryName.make(
                     title: item.title,
                     publishedFileID: item.publishedFileID
                 ),
-                under: downloadsDirectory,
-                fileManager: fileManager
+                under: downloadsDirectory
             )
 
             do {
