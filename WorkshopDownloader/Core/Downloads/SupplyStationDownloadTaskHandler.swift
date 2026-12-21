@@ -186,7 +186,7 @@ struct SupplyStationDownloadTaskHandler: DownloadTaskSourceHandler {
             fileURLs: fileURLs,
             method: method,
             statusMessage: statusMessage,
-            historyPersistenceWarning: historyWarning == nil ? nil : statusMessage
+            historyPersistenceWarning: historyWarning == nil ? nil : DownloadTaskExecutionResult.historyPersistenceWarningMessage
         )
     }
 
