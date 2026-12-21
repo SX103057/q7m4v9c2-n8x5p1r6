@@ -2162,8 +2162,7 @@ enum ManifestParserSmokeTests {
         do {
             _ = try DownloadOutputDirectoryCleanup.createUniqueDirectory(
                 baseName: "must-not-follow",
-                under: linkedRoot,
-                fileManager: fileManager
+                under: linkedRoot
             )
             preconditionFailure("output directory allocation followed a symlinked Downloads root")
         } catch DirectDownloadError.invalidOutputDirectory {
