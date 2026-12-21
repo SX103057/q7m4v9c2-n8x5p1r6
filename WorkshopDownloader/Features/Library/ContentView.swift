@@ -2106,6 +2106,13 @@ struct ContentView: View {
                     )
                 }
                 let archiveURL = try await exportTask.value
+                // The history row can be deleted while the ZIP is being built.
+                // Register the share target only while its owning history entry still exists.
+                guard downloadHistory.contains(where: { $0.id == entry.id }) else {
+                    try? FileManager.default.removeItem(at: archiveURL)
+                    archiveExportingEntryID = nil
+                    return
+                }
                 exportedArchives.setArchiveURL(archiveURL, for: entry.id)
             } catch {
                 archiveExportErrorEntryID = entry.id
