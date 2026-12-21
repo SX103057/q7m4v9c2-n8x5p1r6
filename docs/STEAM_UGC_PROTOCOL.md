@@ -7,13 +7,13 @@
 ### 1.1 直接文件 URL
 
 \`ISteamRemoteStorage/GetPublishedFileDetails/v1/\` 响应中的 \`file_url\` 非空时：
-- 只接受 HTTPS GET；初始 URL 必须有有效主机且不能包含 userinfo。重定向可以跨 CDN 主机，但每一跳都必须继续使用 HTTPS，禁止 HTTPS→HTTP 降级和 URL userinfo；
+- 只接受 HTTPS GET；初始 URL 必须有有效主机且不能包含 userinfo。重定向可以跨 CDN 主机，但每一跳都必须继续使用 HTTPS，禁止 HTTPS→HTTP 降级和 URL userinfo；任务下载前会独占预留输出目录，且只允许写入真实目录。
 - 校验 HTTP 状态码；
 - 有返回大小时校验文件大小；
 - 保存到应用内部下载目录；
 - 使用服务端文件名时必须清理路径分隔符和特殊字符。
 
-当前 iOS App 已实现基础查询和这个路径的 GET 保存，但还没有下载任务列表、重试策略、断点续传或内容 SHA-1 校验。
+当前 iOS App 已实现任务队列、进度、取消、从头重试、HTTPS 下载及大小校验；暂不支持断点续传或直链文件 SHA-1 校验。
 
 ### 1.2 SteamPipe / UGC Manifest
 
