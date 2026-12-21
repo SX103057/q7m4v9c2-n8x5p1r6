@@ -222,8 +222,7 @@ struct SupplyStationDownloadTaskHandler: DownloadTaskSourceHandler {
                 title: title,
                 publishedFileID: publishedFileID
             ),
-            under: downloads,
-            fileManager: fileManager
+            under: downloads
         )
     }
 }
