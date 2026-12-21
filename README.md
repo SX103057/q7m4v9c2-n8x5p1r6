@@ -7,7 +7,7 @@
 - 当前工作仓库：<https://github.com/SX103057/q7m4v9c2-n8x5p1r6>；默认分支为 `main`。
 - 当前开发分支：`feat/pics-workshop-depot-integrated`。PR [#2](https://github.com/SX103057/q7m4v9c2-n8x5p1r6/pull/2) 仍为 Draft / Open / Unmerged；未经明确授权不合并、不修改 `main`。
 - 当前 `main` HEAD：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。
-- 最新成功应用代码验证：CI #651，应用 SHA `890b32729ddbe17b570289068f94faa244037cd6`。它验证了 Steam / 补给站共用 POSIX 原子目录预留，`Downloads` 根目录先经 `lstat` 检查再由 `mkdir` 创建，拒绝指向现存或不存在目标的符号链接；普通直链下载器只接受已预留的真实任务目录。此前 CI #637 已验证 HTTPS-only Steam 直链、跨 CDN HTTPS 跳转及 URL userinfo 拒绝。分支 HEAD 以 GitHub 当前 ref 为准。
+- 最新成功应用代码验证：CI #651，应用 SHA `890b32729ddbe17b570289068f94faa244037cd6`。它验证了 Steam / 补给站共用 POSIX 原子目录预留，`Downloads` 根目录先经 `lstat` 检查再由 `mkdir` 创建，拒绝指向现存或不存在目标的符号链接；普通直链下载器只接受已预留的真实任务目录。此前 CI #637 已验证 HTTPS-only Steam 直链、跨 CDN HTTPS 跳转及 URL userinfo 拒绝。分支 HEAD 以 GitHub 当前 ref 为准。 最近又加入 ZIP 导出与历史删除并发时的清理保护：若用户在 ZIP 后台打包期间删除对应历史，导出完成后会丢弃临时 ZIP、不登记分享入口；该代码提交 `bbda923aed82419d8040fd0f4fb11e0eaf1602df` 正由 CI #652 验证（当前 queued）。
 - CI #651 的 iOS Release 构建、85 项 Smoke Tests、本地 HTTP 进度/取消集成，以及 Steam / PICS / CM / STS2 / Supply Station 目录、详情和 descriptor 在线探测全部成功；手动真实 Supply Station UGC 文件传输步骤为 skipped。最新未签名 IPA Artifact #17490438578，SHA-256 `be709396f6c2350e99c850905c34d209906e4d8186767a93dd0bf1085b885131`，于 2026-12-28 23:15:53 UTC 到期。它对应应用 SHA `890b32729ddbe17b570289068f94faa244037cd6`，安装前必须签名。
 - Steam 7 天、30 天和 365 天排序及分页已在 iPad 验证；30 天和 365 天的第 1、2 页均返回 30 条，滚动锚点验证通过。补给站第 1、2 页的 Steam CM 图片补全均为 30/30，图片成功加载。
 - 大型 STS2 Mod `3829924471` 已由用户此前实机测试；前置依赖下载与继续主 Mod 的 UI 流程也已在此前验收。二者都不属于当前强制重测项。
