@@ -1702,6 +1702,60 @@ enum ManifestParserSmokeTests {
         let refreshedText = try String(contentsOf: persistedURL, encoding: .utf8)
         precondition(!refreshedText.contains("cdn.example") && !refreshedText.contains("secret"), "task error text leaked a URL or token")
 
+        let warningLimitedStore = DownloadTaskStore(
+            fileManager: fileManager,
+            directoryURL: root.appendingPathComponent("WarningLimited", isDirectory: true),
+            maximumEntries: 1
+        )
+        let warningTask = try warningLimitedStore.enqueue(
+            source: .steamAnonymous,
+            sourceItemID: "81",
+            title: "Completed without history",
+            appID: "646570",
+            publishedFileID: "81",
+            method: .directFile
+        )
+        _ = try warningLimitedStore.transition(id: warningTask.id, to: .running)
+        let completedWarning = try warningLimitedStore.transition(
+            id: warningTask.id,
+            to: .completed,
+            errorMessage: "下载已完成，但历史记录保存失败；文件位于 Documents/Downloads/Mod-81/"
+        )
+        precondition(completedWarning.status == .completed && completedWarning.errorMessage != nil)
+        let reloadedWarningTask = try warningLimitedStore.load().first
+        precondition(
+            reloadedWarningTask?.id == warningTask.id && reloadedWarningTask?.errorMessage != nil,
+            "completed history-write warning did not survive task-store reload"
+        )
+        do {
+            _ = try warningLimitedStore.enqueue(
+                source: .steamAnonymous,
+                sourceItemID: "82",
+                title: "Must not evict warning",
+                appID: "646570",
+                publishedFileID: "82",
+                method: .directFile
+            )
+            preconditionFailure("task store silently evicted a completed task with an unsaved-history warning")
+        } catch DownloadTaskStoreError.capacityReached {
+            // Expected until the user explicitly dismisses the warning.
+        }
+        _ = try warningLimitedStore.removeCompleted(id: warningTask.id)
+        let afterWarningDismissal = try warningLimitedStore.enqueue(
+            source: .steamAnonymous,
+            sourceItemID: "82",
+            title: "After warning dismissal",
+            appID: "646570",
+            publishedFileID: "82",
+            method: .directFile
+        )
+        let warningTasksAfterDismissal = try warningLimitedStore.load()
+        precondition(
+            afterWarningDismissal.sourceItemID == "82"
+                && warningTasksAfterDismissal.count == 1,
+            "dismissing a completed warning did not release the task slot"
+        )
+
         let limitedStore = DownloadTaskStore(
             fileManager: fileManager,
             directoryURL: root.appendingPathComponent("Limited", isDirectory: true),
@@ -2027,8 +2081,8 @@ enum ManifestParserSmokeTests {
             "completed task without matching history was not identified as orphaned"
         )
         precondition(
-            !DownloadTaskStore.shouldRemoveCompletedTaskWithoutHistory(steamTask, in: []),
-            "completed task without history should be identified as orphaned"
+            DownloadTaskStore.shouldRemoveCompletedTaskWithoutHistory(steamTask, in: []),
+            "completed task without history and without a warning should be reconciled away"
         )
         var completedWithHistoryWarning = steamTask
         completedWithHistoryWarning.errorMessage = "下载已完成，但历史记录保存失败；文件位于 Documents/Downloads/Mod-123456/"
