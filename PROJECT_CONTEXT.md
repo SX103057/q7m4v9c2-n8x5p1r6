@@ -114,7 +114,7 @@
 ### 当前验证与仓库状态
 
 - 工作仓库：`https://github.com/SX103057/q7m4v9c2-n8x5p1r6`；默认分支 `main` 当前 SHA 为 `f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。
-- 功能分支：`feat/pics-workshop-depot-integrated`。CI #651 已成功验证最新应用 SHA `890b32729ddbe17b570289068f94faa244037cd6`：根目录 `Downloads` 先做 `lstat` 检查、缺失时用 POSIX `mkdir` 原子创建，拒绝目标已存在及悬空的符号链接；Steam / 补给站任务目录仍以独占 `mkdir` 预留，下载器只接受真实已预留目录。CI #637 已验证 HTTPS-only Steam 直链和 HTTPS 重定向策略。分支 HEAD 会随文档提交移动，改代码前必须读取 GitHub 当前 branch ref。
+- 功能分支：`feat/pics-workshop-depot-integrated`。最新完整通过 CI 的应用 SHA 为 `890b32729ddbe17b570289068f94faa244037cd6`（CI #651）：根目录 `Downloads` 先做 `lstat` 检查、缺失时用 POSIX `mkdir` 原子创建，拒绝目标已存在及悬空的符号链接；Steam / 补给站任务目录仍以独占 `mkdir` 预留，下载器只接受真实已预留目录。其后代码分支 HEAD 为 `bbda923aed82419d8040fd0f4fb11e0eaf1602df`，增加 ZIP 后台导出与历史删除并发时的临时文件清理保护；CI #652 已触发但当前 queued，尚未验证。分支 HEAD 会随文档提交移动，改代码前必须读取 GitHub 当前 branch ref。
 - CI #651 成功：iOS Release build、85 项 Smoke Tests、本地 HTTP 进度/取消集成测试、Steam / PICS / CM / STS2 / 补给站目录/详情/descriptor 在线探测通过。手动真实 Supply Station UGC 文件传输被跳过。
 - iPad 已验收：Steam 7 / 30 / 365 天排序和分页；补给站第 1、2 页预览图 Steam CM fallback 30/30；大型 STS2 Mod `3829924471`（用户此前测试）；前置依赖 UI 下载流程（用户此前测试）。这些项目不得因旧文档记录而重复列为必测。Steam QR 登录协议和版本候选解析有 CI 覆盖，但尚未把真实账号登录、登录后授权下载及历史版本选择的完整设备表现标为实机通过。
 - **历史容量策略（已由 CI #624 验证，SHA `0584f9d`）：** `DownloadHistoryStore` 默认仍为 100 条；到达上限会在下载前以明确错误阻止新任务，`load()` 保留并显示已有所有记录，不再 `.prefix(maximumEntries)` 隐藏旧索引，`record()` 不再替换最旧条目。用户删除历史时才会删除该条目追踪的本地文件。旧版本已经丢失索引的目录无法从旧 JSON 自动恢复；不能自动清理这些未知归属的文件。
