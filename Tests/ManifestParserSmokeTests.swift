@@ -922,8 +922,7 @@ enum ManifestParserSmokeTests {
 
         let resolvedSteamFile = DownloadHistoryStore.existingFileURL(
             for: "Downloads/Steam/mod.bin",
-            documentsDirectory: documents,
-            fileManager: fileManager
+            documentsDirectory: documents
         )
         precondition(
             resolvedSteamFile?.standardizedFileURL == steamManifestFile.standardizedFileURL,
@@ -2106,16 +2105,14 @@ enum ManifestParserSmokeTests {
 
         let firstReservation = try DownloadOutputDirectoryCleanup.createUniqueDirectory(
             baseName: "new-mod",
-            under: downloads,
-            fileManager: fileManager
+            under: downloads
         )
         precondition(firstReservation.name == "new-mod", "an unused output name was not reserved")
         precondition(fileManager.fileExists(atPath: firstReservation.url.path), "reserved output directory was not created")
 
         let secondReservation = try DownloadOutputDirectoryCleanup.createUniqueDirectory(
             baseName: "new-mod",
-            under: downloads,
-            fileManager: fileManager
+            under: downloads
         )
         precondition(
             secondReservation.name != firstReservation.name
@@ -2129,8 +2126,7 @@ enum ManifestParserSmokeTests {
         try fileManager.createDirectory(at: emptyDirectory, withIntermediateDirectories: false)
         let collisionReservation = try DownloadOutputDirectoryCleanup.createUniqueDirectory(
             baseName: "empty-mod",
-            under: downloads,
-            fileManager: fileManager
+            under: downloads
         )
         precondition(
             collisionReservation.name != "empty-mod"
@@ -2178,6 +2174,36 @@ enum ManifestParserSmokeTests {
             linkedRootTargetContents.isEmpty,
             "atomic directory allocation wrote through a symlinked Downloads root"
         )
+        let danglingRootTarget = root.appendingPathComponent("not-created-target", isDirectory: true)
+        let danglingRoot = root.appendingPathComponent("dangling-downloads", isDirectory: true)
+        try fileManager.createSymbolicLink(at: danglingRoot, withDestinationURL: danglingRootTarget)
+        do {
+            _ = try DownloadOutputDirectoryCleanup.createUniqueDirectory(
+                baseName: "must-not-create-through-dangling-link",
+                under: danglingRoot
+            )
+            preconditionFailure("output directory allocation followed a dangling Downloads symlink")
+        } catch DirectDownloadError.invalidOutputDirectory {
+            // Expected: lstat must reject the symlink before attempting mkdir through it.
+        }
+        precondition(
+            !fileManager.fileExists(atPath: danglingRootTarget.path),
+            "Downloads setup created a directory through a dangling symlink"
+        )
+
+        let freshParent = root.appendingPathComponent("fresh-parent", isDirectory: true)
+        try fileManager.createDirectory(at: freshParent, withIntermediateDirectories: false)
+        let freshDownloads = freshParent.appendingPathComponent("Downloads", isDirectory: true)
+        let freshReservation = try DownloadOutputDirectoryCleanup.createUniqueDirectory(
+            baseName: "first-download",
+            under: freshDownloads
+        )
+        precondition(
+            DownloadOutputDirectoryCleanup.isRealDirectory(at: freshDownloads)
+                && fileManager.fileExists(atPath: freshReservation.url.path),
+            "a missing Downloads root was not created safely"
+        )
+        DownloadOutputDirectoryCleanup.removeIfEmpty(freshReservation.url, under: freshDownloads)
 
         let symlinkTarget = downloads.appendingPathComponent("symlink-target", isDirectory: true)
         try fileManager.createDirectory(at: symlinkTarget, withIntermediateDirectories: false)
@@ -7322,8 +7348,7 @@ enum ManifestParserSmokeTests {
         precondition(entries[0].relativePaths.count == 1, "history should contain one relative file path")
         precondition(DownloadHistoryStore.existingFileURL(
             for: entries[0].relativePaths[0],
-            documentsDirectory: documents,
-            fileManager: fileManager
+            documentsDirectory: documents
         ) == savedURL, "history path did not resolve to the downloaded file")
     }
 
