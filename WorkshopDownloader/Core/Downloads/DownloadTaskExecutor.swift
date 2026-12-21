@@ -5,9 +5,21 @@ struct DownloadTaskExecutionResult {
     let fileURLs: [URL]
     let method: DownloadHistoryMethod
     let statusMessage: String
-    /// Non-nil when the files were downloaded but the history index could not be saved.
-    /// This warning is persisted on the completed task so reconciliation won't hide the files.
-    let historyPersistenceWarning: String? = nil
+    /// Non-nil when files were downloaded but the history index could not be saved.
+    /// The completed task retains this warning so startup reconciliation keeps it visible.
+    let historyPersistenceWarning: String?
+
+    init(
+        fileURLs: [URL],
+        method: DownloadHistoryMethod,
+        statusMessage: String,
+        historyPersistenceWarning: String? = nil
+    ) {
+        self.fileURLs = fileURLs
+        self.method = method
+        self.statusMessage = statusMessage
+        self.historyPersistenceWarning = historyPersistenceWarning
+    }
 }
 
 enum DownloadTaskExecutionError: LocalizedError {
