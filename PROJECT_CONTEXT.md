@@ -114,15 +114,16 @@
 ### 当前验证与仓库状态
 
 - 工作仓库：`https://github.com/SX103057/q7m4v9c2-n8x5p1r6`；默认分支 `main` 当前 SHA 为 `f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。
-- 功能分支：`feat/pics-workshop-depot-integrated`。CI #637 已成功验证最新应用 SHA `e202e94083f116499e4462711a210ba1b8b0a72f`，包括 HTTPS-only Steam 普通直链、拒绝 HTTPS URL userinfo、POSIX 原子目录预留、符号链接 Downloads 根目录拒绝。此前 CI #624 已验证历史容量保护和两来源失败目录安全清理。CI #636 只因新增测试断言写法导致 Smoke 编译失败，修正后由 #637 通过。分支 HEAD 会随文档提交移动，改代码前必须读取 GitHub 当前 branch ref。
-- CI #637 成功：iOS Release build、85 项 Smoke Tests、本地 HTTP 进度/取消集成测试、Steam / PICS / CM / STS2 / 补给站目录/详情/descriptor 在线探测通过。手动真实 Supply Station UGC 文件传输被跳过。
+- 功能分支：`feat/pics-workshop-depot-integrated`。CI #651 已成功验证最新应用 SHA `890b32729ddbe17b570289068f94faa244037cd6`：根目录 `Downloads` 先做 `lstat` 检查、缺失时用 POSIX `mkdir` 原子创建，拒绝目标已存在及悬空的符号链接；Steam / 补给站任务目录仍以独占 `mkdir` 预留，下载器只接受真实已预留目录。CI #637 已验证 HTTPS-only Steam 直链和 HTTPS 重定向策略。分支 HEAD 会随文档提交移动，改代码前必须读取 GitHub 当前 branch ref。
+- CI #651 成功：iOS Release build、85 项 Smoke Tests、本地 HTTP 进度/取消集成测试、Steam / PICS / CM / STS2 / 补给站目录/详情/descriptor 在线探测通过。手动真实 Supply Station UGC 文件传输被跳过。
 - iPad 已验收：Steam 7 / 30 / 365 天排序和分页；补给站第 1、2 页预览图 Steam CM fallback 30/30；大型 STS2 Mod `3829924471`（用户此前测试）；前置依赖 UI 下载流程（用户此前测试）。这些项目不得因旧文档记录而重复列为必测。Steam QR 登录协议和版本候选解析有 CI 覆盖，但尚未把真实账号登录、登录后授权下载及历史版本选择的完整设备表现标为实机通过。
 - **历史容量策略（已由 CI #624 验证，SHA `0584f9d`）：** `DownloadHistoryStore` 默认仍为 100 条；到达上限会在下载前以明确错误阻止新任务，`load()` 保留并显示已有所有记录，不再 `.prefix(maximumEntries)` 隐藏旧索引，`record()` 不再替换最旧条目。用户删除历史时才会删除该条目追踪的本地文件。旧版本已经丢失索引的目录无法从旧 JSON 自动恢复；不能自动清理这些未知归属的文件。
 - **已由 CI #614 验证：** 已完成任务与历史记录核对现在同时比较来源、AppID 和 PublishedFileID；Steam QR 挑战 URL 拒绝非默认 HTTPS 端口；Steam 账号会话 Vault 将 Keychain 读取、写入和清除串行化，避免清除后旧读取结果重新缓存。
+- **已由 CI #646 验证：** 下载文件已成功落盘、但历史索引写入失败时，执行结果会携带固定且不含 URL/凭据的警告；完成任务保留该警告并跨重启显示，不因没有历史条目而被自动清理，也不会被任务容量回收。用户可以选择只移除任务提示，文件不删除。
 - **已由 CI #619 验证：** Steam 下载失败时仅尝试删除空的 app-owned 输出目录；先用 `lstat` 排除符号链接和非目录，再用 POSIX `rmdir`，不会递归删除非空目录。
-- **已由 CI #624 / #637 验证：** 历史达到 100 条时，在网络请求前阻止新任务，不丢旧索引。Steam 与补给站通过 POSIX `mkdir` 原子预留唯一目录；Downloads 根目录必须是真实目录；失败时只删除本次预留且仍为空的目录，不递归清理未登记文件。
+- **已由 CI #624 / #637 / #651 验证：** 历史达到 100 条时，在网络请求前阻止新任务，不丢旧索引。Steam 与补给站通过 POSIX `mkdir` 原子预留唯一目录；`Downloads` 根目录先经 `lstat` 检查、缺失时用 `mkdir` 创建，拒绝悬空和现存符号链接；普通直链下载器只接受真实已预留目录。失败时只删除本次预留且仍为空的目录，不递归清理未登记文件。
 - PR #2 仍为 Draft / Open / Unmerged；`main` 未修改。未经用户明确授权不得合并。
-- 最新成功构建的 unsigned IPA Artifact #16404627981：<https://github.com/SX103057/q7m4v9c2-n8x5p1r6/actions/runs/48543943740/artifacts/16404627981>；SHA-256 `c0b3a2222f166384ebd4de6c46cee6c7ebeb2326cde23eb64d1478fd2d28dca0`；到期时间 2026-12-17 12:20:47 UTC。该产物对应最新已通过 CI #624 的应用 SHA `0584f9dfd12fe7ed7bfcd3da204ead90a7f21102`；安装前必须签名。
+- 最新成功构建的 unsigned IPA Artifact #17490438578：<https://github.com/SX103057/q7m4v9c2-n8x5p1r6/actions/runs/50922616476/artifacts/17490438578>；SHA-256 `be709396f6c2350e99c850905c34d209906e4d8186767a93dd0bf1085b885131`；到期时间 2026-12-28 23:15:53 UTC。该产物对应最新已通过 CI #651 的应用 SHA `890b32729ddbe17b570289068f94faa244037cd6`；安装前必须签名。
 - 仓库当前为 Public；项目许可证尚未指定。提交前检查密钥、账号凭据和私人数据。
 
 ## 6. Steam UGC 下载的已知真实流程
@@ -169,7 +170,7 @@
 ## 9. 当前下一步优先级（截至 2026-12-10）
 
 1. **完成 PR #2 全量代码审查。** 重点检查下载状态机、Steam / Supply Station 来源隔离、授权和错误边界、历史持久化、文件组装、ZIP 导出；CI 通过不等于完成逐段审查。
-2. **完成历史记录写入失败的恢复体验审查。** 下载本身完成但历史 JSON 写入失败时，当前会展示警告；需要确认该已完成任务是否会在下次启动被无历史记录对账逻辑移除，导致文件失去应用内管理入口。不要自动删除文件；先决定是否保留带警告的任务记录或增加恢复入口。历史容量保护和目录原子预留已由 CI #637 验证。
+2. **历史记录写入失败恢复已完成。** 下载文件成功但历史 JSON 写入失败时，已完成任务保留固定警告并跨重启显示，不被无历史记录对账或任务容量回收淘汰；用户移除提示不会删除文件。CI #646 已验证。
 3. **完成定向实机验收。** Steam QR 登录/清除/可选记住会话；AuthorSnapshot / ChangeHistory 历史版本候选选择与实际 Manifest 下载；版本检查；ZIP 分享 / Files 保存 / A-B Mod 内容身份；Supply Station 分页；DIRECT 模式真实文件下载。
 4. **保持 PR 状态不变。** PR #2 继续 Draft / Open / Unmerged；不要合并、关闭或修改 `main`，除非用户明确授权。
 5. **发布前仓库检查。** 仓库是 Public；检查密钥、账号凭据、个人数据和不应公开的日志。明确项目许可证和第三方代码声明。
