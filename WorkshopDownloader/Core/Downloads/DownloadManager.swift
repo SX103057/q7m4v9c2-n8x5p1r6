@@ -456,14 +456,13 @@ struct DownloadManager {
             "Downloads",
             isDirectory: true
         )
-        try fileManager.createDirectory(
-            at: downloadsDirectory,
-            withIntermediateDirectories: true
-        )
+        try DownloadOutputDirectoryCleanup.ensureDownloadsDirectory(downloadsDirectory)
         let destinationDirectory: URL
         if let outputDirectoryName {
-            guard outputDirectoryName != ".",
+            guard !outputDirectoryName.isEmpty,
+                  outputDirectoryName != ".",
                   outputDirectoryName != "..",
+                  outputDirectoryName.utf8.count <= 255,
                   URL(fileURLWithPath: outputDirectoryName).lastPathComponent == outputDirectoryName,
                   !outputDirectoryName.contains("/"),
                   !outputDirectoryName.contains("\\") else {
@@ -473,10 +472,9 @@ struct DownloadManager {
                 outputDirectoryName,
                 isDirectory: true
             )
-            try fileManager.createDirectory(
-                at: destinationDirectory,
-                withIntermediateDirectories: true
-            )
+            guard DownloadOutputDirectoryCleanup.isRealDirectory(at: destinationDirectory) else {
+                throw DirectDownloadError.invalidOutputDirectory
+            }
         } else {
             destinationDirectory = downloadsDirectory
         }
