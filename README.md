@@ -7,17 +7,18 @@
 - 当前工作仓库：<https://github.com/SX103057/q7m4v9c2-n8x5p1r6>；默认分支为 `main`。
 - 当前开发分支：`feat/pics-workshop-depot-integrated`。PR [#2](https://github.com/SX103057/q7m4v9c2-n8x5p1r6/pull/2) 仍为 Draft / Open / Unmerged；未经明确授权不合并、不修改 `main`。
 - 当前 `main` HEAD：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。
-- 最新成功应用代码验证：CI #637，应用 SHA `e202e94083f116499e4462711a210ba1b8b0a72f`。它验证了 Steam 文件 URL 与 Web API fallback 强制 HTTPS、重定向链禁止降级到 HTTP 和 URL userinfo、Steam 与补给站目录原子预留，以及拒绝符号链接形式的 Downloads 根目录。CI #629 已先验证 HTTPS-only 策略；CI #633 验证了两来源目录预留的初版实现；CI #636 的失败仅是新增测试把 `try` 放进 `precondition` autoclosure，已修正并由 #637 通过。分支 HEAD 以 GitHub 当前 ref 为准。
-- CI #637 的 iOS Release 构建、85 项 Smoke Tests、本地 HTTP 进度/取消集成，以及 Steam / PICS / CM / STS2 / Supply Station 目录、详情和 descriptor 在线探测全部成功；手动真实 Supply Station UGC 文件传输步骤为 skipped。最新未签名 IPA Artifact #16407882290，SHA-256 `e6a6ce7d0a84b15772df6eaa648cc0248011da4ce38d069876ad1dd31860304c`，于 2026-12-17 12:46:42 UTC 到期。它对应应用 SHA `e202e94083f116499e4462711a210ba1b8b0a72f`，安装前必须签名。
+- 最新成功应用代码验证：CI #651，应用 SHA `890b32729ddbe17b570289068f94faa244037cd6`。它验证了 Steam / 补给站共用 POSIX 原子目录预留，`Downloads` 根目录先经 `lstat` 检查再由 `mkdir` 创建，拒绝指向现存或不存在目标的符号链接；普通直链下载器只接受已预留的真实任务目录。此前 CI #637 已验证 HTTPS-only Steam 直链、跨 CDN HTTPS 跳转及 URL userinfo 拒绝。分支 HEAD 以 GitHub 当前 ref 为准。
+- CI #651 的 iOS Release 构建、85 项 Smoke Tests、本地 HTTP 进度/取消集成，以及 Steam / PICS / CM / STS2 / Supply Station 目录、详情和 descriptor 在线探测全部成功；手动真实 Supply Station UGC 文件传输步骤为 skipped。最新未签名 IPA Artifact #17490438578，SHA-256 `be709396f6c2350e99c850905c34d209906e4d8186767a93dd0bf1085b885131`，于 2026-12-28 23:15:53 UTC 到期。它对应应用 SHA `890b32729ddbe17b570289068f94faa244037cd6`，安装前必须签名。
 - Steam 7 天、30 天和 365 天排序及分页已在 iPad 验证；30 天和 365 天的第 1、2 页均返回 30 条，滚动锚点验证通过。补给站第 1、2 页的 Steam CM 图片补全均为 30/30，图片成功加载。
 - 大型 STS2 Mod `3829924471` 已由用户此前实机测试；前置依赖下载与继续主 Mod 的 UI 流程也已在此前验收。二者都不属于当前强制重测项。
 - 补给站 UGC 已有真实文件下载成功记录，包括此前 iPad 对条目 `3851660845` 的 4 文件 / 53 分块 / 约 51.6 MB 下载与完整性验证。不能把 #606 的 skipped 误写成 UGC 链路未验证。
 - 最近代码审查修复了 Steam CDN 授权的 `host` / `vhost` 不一致问题；Manifest 与 Chunk 的 CDN token 请求现在使用内容 URL 对应的虚拟主机，新增回归 fixture，已由 #606 验证。
 - Steam 普通直链的 `file_url` 与 Web API fallback 现在只接受 HTTPS；初始 URL 和每次重定向均拒绝 HTTP、HTTPS 降级及 URL userinfo。允许跨 CDN 主机 HTTPS 跳转；补给站 DIRECT 仍采用更严格的同源 HTTPS 策略。CI #637 已验证。
-- Steam 与补给站下载任务先用 POSIX `mkdir` 原子预留唯一输出目录；如果名字已被文件、目录或符号链接占用，就换随机名称。Downloads 根目录必须是真实目录。失败时仅删除本次预留且仍为空的目录；通过 `lstat` / `rmdir` 处理，不递归删除未登记文件。CI #637 已验证。
+- Steam 与补给站下载任务先用 POSIX `mkdir` 原子预留唯一输出目录；如果名字已被文件、目录或符号链接占用，就换随机名称。`Downloads` 根目录先用 `lstat` 验证，再用 `mkdir` 原子创建；现存和悬空符号链接均会在创建前被拒绝。普通直链下载器不再创建或复用未预留的任务目录。失败时仅删除本次预留且仍为空的目录；通过 `lstat` / `rmdir` 处理，不递归删除未登记文件。CI #651 已验证。
 - Steam 官方二维码登录和按作者快照 / 保存的更新历史选择 Workshop Manifest 版本的代码已接入，并有协议解析与版本匹配 smoke tests。真实账号扫码登录、登录后具体 STS2 内容是否获 Steam 授权、历史版本选择后真实下载，尚无当前 PR 的 iPad 实机验收结论；登录不保证突破 Steam 对具体内容的权限限制。
+- 下载文件成功但历史 JSON 写入失败时，任务仍标记为已完成，并在任务列表显示“历史记录未保存”警告；该警告跨重启保留，不会被自动对账或任务容量清理淘汰。用户可选择“仅移除提示（保留文件）”，不会删除下载文件。CI #646 已验证。
 - **历史记录容量保护（已由 CI #624 及后续 CI 验证，应用 SHA `0584f9df`）：** 历史默认上限仍为 100 条；达到上限后，新的下载会在网络请求前被阻止，明确提示用户先整理历史。读取时不再按较低配置隐藏已有记录，写入时不再静默丢弃最旧索引。删除历史会删除该记录追踪的本地文件，必须由用户主动操作。此前旧版本已经丢失索引的文件无法从历史 JSON 自动恢复，也不会自动删除。
-- 最新成功构建的未签名 IPA：[Artifact #16407882290](https://github.com/SX103057/q7m4v9c2-n8x5p1r6/actions/runs/48548464307/artifacts/16407882290)，SHA-256：`e6a6ce7d0a84b15772df6eaa648cc0248011da4ce38d069876ad1dd31860304c`，于 2026-12-17 12:46:42 UTC 到期。该产物对应最新已通过 CI #637 的应用 SHA `e202e94083f116499e4462711a210ba1b8b0a72f`；安装前必须签名。
+- 最新成功构建的未签名 IPA：[Artifact #17490438578](https://github.com/SX103057/q7m4v9c2-n8x5p1r6/actions/runs/50922616476/artifacts/17490438578)，SHA-256：`be709396f6c2350e99c850905c34d209906e4d8186767a93dd0bf1085b885131`，于 2026-12-28 23:15:53 UTC 到期。该产物对应最新已通过 CI #651 的应用 SHA `890b32729ddbe17b570289068f94faa244037cd6`；安装前必须签名。
 - 仓库目前为 **Public**，尚未指定项目许可证。公开仓库提交前继续检查密钥、账号凭据和私人数据。
 
 本节是当前状态的权威摘要。下方带有更早日期的验证记录属于历史快照；发生冲突时，以本节、对应日期的项目补充文档和 GitHub 当前分支/Actions 状态为准。
