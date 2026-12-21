@@ -9,6 +9,9 @@ struct DownloadTaskExecutionResult {
     /// The completed task retains this warning so startup reconciliation keeps it visible.
     let historyPersistenceWarning: String?
 
+    static let historyPersistenceWarningMessage =
+        "文件已下载并保留在本应用 Documents/Downloads 目录；历史记录未保存。可通过“文件”App 查看，或仅移除此提示。"
+
     init(
         fileURLs: [URL],
         method: DownloadHistoryMethod,
@@ -326,7 +329,7 @@ struct SteamAnonymousDownloadTaskHandler: DownloadTaskSourceHandler {
             fileURLs: fileURLs,
             method: record.method,
             statusMessage: statusMessage,
-            historyPersistenceWarning: historyWarning == nil ? nil : statusMessage
+            historyPersistenceWarning: historyWarning == nil ? nil : DownloadTaskExecutionResult.historyPersistenceWarningMessage
         )
     }
 
