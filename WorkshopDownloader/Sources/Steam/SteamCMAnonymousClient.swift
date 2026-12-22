@@ -821,10 +821,10 @@ struct SteamCMAnonymousClient: Sendable {
         deadline: TimeInterval
     ) async throws -> [Data] {
         try Task.checkCancellation()
-        guard SteamCMDeadline.remainingTime(
+        guard let remaining = SteamCMDeadline.remainingTime(
             until: deadline,
             now: ProcessInfo.processInfo.systemUptime
-        ) != nil else {
+        ) else {
             throw SteamCMProtocolError.serviceResponseTimedOut
         }
         let body = SteamCMMessageBuilder.picsPackageInfoRequestBody(packageID: packageID)
@@ -835,13 +835,44 @@ struct SteamCMAnonymousClient: Sendable {
             sessionID: sessionContext.sessionID,
             body: body
         )
-        try await socket.send(.data(packet))
-        return try await receivePICSPackageInfoResponses(
-            socket,
-            jobID: jobID,
-            sessionContext: sessionContext,
-            deadline: deadline
-        )
+
+        // Keep one watchdog alive across both the WebSocket send and all response
+        // packets. The per-receive timeout below uses the same deadline as well.
+        let timeoutFlag = SteamCMTimeoutFlag()
+        let timeoutNanoseconds = UInt64((remaining * 1_000_000_000).rounded(.up))
+        let deadlineTask = Task {
+            do {
+                try await Task.sleep(nanoseconds: timeoutNanoseconds)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            timeoutFlag.markFired()
+            socket.cancel(with: .goingAway, reason: nil)
+        }
+        defer { deadlineTask.cancel() }
+
+        do {
+            try await socket.send(.data(packet))
+            guard !timeoutFlag.didFire else {
+                throw SteamCMProtocolError.serviceResponseTimedOut
+            }
+            let responseBodies = try await receivePICSPackageInfoResponses(
+                socket,
+                jobID: jobID,
+                sessionContext: sessionContext,
+                deadline: deadline
+            )
+            guard !timeoutFlag.didFire else {
+                throw SteamCMProtocolError.serviceResponseTimedOut
+            }
+            return responseBodies
+        } catch {
+            if timeoutFlag.didFire {
+                throw SteamCMProtocolError.serviceResponseTimedOut
+            }
+            throw error
+        }
     }
 
     private func receivePICSPackageInfoResponses(
