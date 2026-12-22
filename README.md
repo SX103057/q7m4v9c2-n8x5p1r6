@@ -6,21 +6,23 @@
 
 - 当前工作仓库：<https://github.com/SX103057/q7m4v9c2-n8x5p1r6>；默认分支为 `main`。
 - 当前开发分支：`feat/pics-workshop-depot-integrated`。PR [#2](https://github.com/SX103057/q7m4v9c2-n8x5p1r6/pull/2) 仍为 Draft / Open / Unmerged；未经明确授权不合并、不修改 `main`。
-- 当前 `main` HEAD：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。
-- 最新成功应用代码验证：CI #651，应用 SHA `890b32729ddbe17b570289068f94faa244037cd6`。它验证了 Steam / 补给站共用 POSIX 原子目录预留，`Downloads` 根目录先经 `lstat` 检查再由 `mkdir` 创建，拒绝指向现存或不存在目标的符号链接；普通直链下载器只接受已预留的真实任务目录。此前 CI #637 已验证 HTTPS-only Steam 直链、跨 CDN HTTPS 跳转及 URL userinfo 拒绝。分支 HEAD 以 GitHub 当前 ref 为准。 最近又加入 ZIP 导出与历史删除并发时的清理保护：若用户在 ZIP 后台打包期间删除对应历史，导出完成后会丢弃临时 ZIP、不登记分享入口；该代码提交 `bbda923aed82419d8040fd0f4fb11e0eaf1602df` 正由 CI #652 验证（当前 queued）。
-- CI #651 的 iOS Release 构建、85 项 Smoke Tests、本地 HTTP 进度/取消集成，以及 Steam / PICS / CM / STS2 / Supply Station 目录、详情和 descriptor 在线探测全部成功；手动真实 Supply Station UGC 文件传输步骤为 skipped。最新未签名 IPA Artifact #17490438578，SHA-256 `be709396f6c2350e99c850905c34d209906e4d8186767a93dd0bf1085b885131`，于 2026-12-28 23:15:53 UTC 到期。它对应应用 SHA `890b32729ddbe17b570289068f94faa244037cd6`，安装前必须签名。
+- 当前 `main` HEAD：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`；本开发分支 HEAD：`57fc04e1ac88fe6b037a9bf09cb3d6c950ca10c1`。
+- **最近成功 CI：Run #663**（commit `57fc04e1`）。iOS Release 构建成功；88 项 Smoke Tests 全部通过；本地 HTTP 下载进度/取消测试通过；Steam 目录、PICS AppInfo、匿名 CM、STS2 工坊浏览/依赖、补给站目录/详情/下载描述符在线探测通过。手动启用的 Supply Station UGC 实际文件传输步骤为 skipped，不能将其记为本次 Run 已验证。
+- Run [#662](https://github.com/SX103057/q7m4v9c2-n8x5p1r6/actions/runs/50939920164) 已成功验证任务重启恢复逻辑和旧版历史 JSON 兼容；Run [#660](https://github.com/SX103057/q7m4v9c2-n8x5p1r6/actions/runs/50938100705) 已成功验证历史删除 journal 与失败恢复。这些是 CI/Smoke Test 结果，不替代 iPad 真机验收。
+- 最新未签名 IPA：[Artifact #17498867980](https://github.com/SX103057/q7m4v9c2-n8x5p1r6/actions/runs/50943502890/artifacts/17498867980)，大小 1,601,399 bytes；上传 ZIP SHA-256：`7b39f999c86e537c375bb3a095ab4baac7f75816af9cfd1caa5f842b3199cfec`；到期时间为 2026-12-29 01:23:19 UTC。该产物对应应用 SHA `57fc04e1ac88fe6b037a9bf09cb3d6c950ca10c1`，安装前必须签名。
 - Steam 7 天、30 天和 365 天排序及分页已在 iPad 验证；30 天和 365 天的第 1、2 页均返回 30 条，滚动锚点验证通过。补给站第 1、2 页的 Steam CM 图片补全均为 30/30，图片成功加载。
 - 大型 STS2 Mod `3829924471` 已由用户此前实机测试；前置依赖下载与继续主 Mod 的 UI 流程也已在此前验收。二者都不属于当前强制重测项。
-- 补给站 UGC 已有真实文件下载成功记录，包括此前 iPad 对条目 `3851660845` 的 4 文件 / 53 分块 / 约 51.6 MB 下载与完整性验证。不能把 #606 的 skipped 误写成 UGC 链路未验证。
-- 最近代码审查修复了 Steam CDN 授权的 `host` / `vhost` 不一致问题；Manifest 与 Chunk 的 CDN token 请求现在使用内容 URL 对应的虚拟主机，新增回归 fixture，已由 #606 验证。
-- Steam 普通直链的 `file_url` 与 Web API fallback 现在只接受 HTTPS；初始 URL 和每次重定向均拒绝 HTTP、HTTPS 降级及 URL userinfo。允许跨 CDN 主机 HTTPS 跳转；补给站 DIRECT 仍采用更严格的同源 HTTPS 策略。CI #637 已验证。
-- Steam 与补给站下载任务先用 POSIX `mkdir` 原子预留唯一输出目录；如果名字已被文件、目录或符号链接占用，就换随机名称。`Downloads` 根目录先用 `lstat` 验证，再用 `mkdir` 原子创建；现存和悬空符号链接均会在创建前被拒绝。普通直链下载器不再创建或复用未预留的任务目录。失败时仅删除本次预留且仍为空的目录；通过 `lstat` / `rmdir` 处理，不递归删除未登记文件。CI #651 已验证。
-- Steam 官方二维码登录和按作者快照 / 保存的更新历史选择 Workshop Manifest 版本的代码已接入，并有协议解析与版本匹配 smoke tests。真实账号扫码登录、登录后具体 STS2 内容是否获 Steam 授权、历史版本选择后真实下载，尚无当前 PR 的 iPad 实机验收结论；登录不保证突破 Steam 对具体内容的权限限制。
-- 下载文件成功但历史 JSON 写入失败时，任务仍标记为已完成，并在任务列表显示“历史记录未保存”警告；该警告跨重启保留，不会被自动对账或任务容量清理淘汰。用户可选择“仅移除提示（保留文件）”，不会删除下载文件。CI #646 已验证。
-- **历史记录容量保护（已由 CI #624 及后续 CI 验证，应用 SHA `0584f9df`）：** 历史默认上限仍为 100 条；达到上限后，新的下载会在网络请求前被阻止，明确提示用户先整理历史。读取时不再按较低配置隐藏已有记录，写入时不再静默丢弃最旧索引。删除历史会删除该记录追踪的本地文件，必须由用户主动操作。此前旧版本已经丢失索引的文件无法从历史 JSON 自动恢复，也不会自动删除。
-- 最新成功构建的未签名 IPA：[Artifact #17490438578](https://github.com/SX103057/q7m4v9c2-n8x5p1r6/actions/runs/50922616476/artifacts/17490438578)，SHA-256：`be709396f6c2350e99c850905c34d209906e4d8186767a93dd0bf1085b885131`，于 2026-12-28 23:15:53 UTC 到期。该产物对应最新已通过 CI #651 的应用 SHA `890b32729ddbe17b570289068f94faa244037cd6`；安装前必须签名。
+- 补给站 UGC 已有真实文件下载成功记录，包括此前 iPad 对条目 `3851660845` 的 4 文件 / 53 分块 / 约 51.6 MB 下载与完整性验证。不能把 CI 中手动传输步骤的 skipped 误写成 UGC 链路从未验证。
+- Steam CDN 授权的 `host` / `vhost` 不一致问题已修复；Manifest 与 Chunk 的 CDN token 请求使用内容 URL 对应的虚拟主机，并有回归 fixture。
+- Steam 普通直链的 `file_url` 与 Web API fallback 只接受 HTTPS；初始 URL 和每次重定向均拒绝 HTTP、HTTPS 降级及 URL userinfo。允许跨 CDN 主机 HTTPS 跳转；补给站 DIRECT 仍采用更严格的同源 HTTPS 策略。
+- Steam 与补给站下载任务先用 POSIX `mkdir` 原子预留唯一输出目录；`Downloads` 根目录先经 `lstat` 验证再用 `mkdir` 原子创建，拒绝现存和悬空符号链接。失败时只清理本次预留且仍为空的目录。
+- Steam 官方二维码登录和按作者快照 / 保存的更新历史选择 Workshop Manifest 版本的代码已接入，并有协议解析与版本匹配 Smoke Tests。真实扫码登录、登录后具体 STS2 内容授权、历史版本选择后的真实下载，尚无当前 PR 的 iPad 实机验收结论；登录不保证突破 Steam 对具体内容的权限限制。
+- 下载文件成功但历史 JSON 写入失败时，任务仍标记为已完成，并在任务列表显示“历史记录未保存”警告；该警告跨重启保留。用户可选择“仅移除提示（保留文件）”，不会删除下载文件。
+- 历史删除采用可恢复事务：先持久化待删除 journal，再删除该记录追踪的文件、更新索引，最后清理 journal；恢复时验证历史条目身份和路径完全匹配，失败时保留 journal 供下次加载重试。
+- 重启恢复不会自动续传：queued 任务恢复为 interrupted；running 任务只有在历史记录中的任务 UUID、来源、来源条目 ID、AppID 和 PublishedFileID 全部匹配时才恢复为 completed，否则恢复为 interrupted。旧版缺少任务 UUID 的历史记录不会被误判为完成。
+- 历史记录默认上限仍为 100 条；达到上限后，新下载会在网络请求前被阻止并提示用户整理历史。历史上限导致旧文件失去管理入口的问题仍待确定保留策略，不能默默丢索引或未经确认删除用户文件。
+- ZIP 导出已由 Run #663 验证：`maximumPayloadBytes` 限制所有 Mod 原始文件的合计大小，默认 2 GiB，不是最终 ZIP 文件总大小。当前使用 STORE 无压缩 ZIP32，封装开销可能使最终 ZIP 略大于 2 GiB；不支持 ZIP64。导出还会校验 CRC32，并拒绝路径穿越、符号链接、跨下载目录混合打包和超限输入文件。
 - 仓库目前为 **Public**，尚未指定项目许可证。公开仓库提交前继续检查密钥、账号凭据和私人数据。
-
 本节是当前状态的权威摘要。下方带有更早日期的验证记录属于历史快照；发生冲突时，以本节、对应日期的项目补充文档和 GitHub 当前分支/Actions 状态为准。
 
 ## Workshop 浏览与排序
@@ -68,7 +70,7 @@
 - 完成下载时保存来源版本基线：Steam 优先记录 `hcontent_file`/Manifest 标识，缺失时使用远端 `time_updated`；尖塔补给站记录 `contentVersion` 与 Manifest 标识。
 - 下载历史中的 Steam/尖塔补给站记录提供只读“检查更新”。Steam 优先比较 `hcontent_file`/Manifest；历史基线本来没有 Manifest 身份时才用远端 `time_updated` 回退。若曾保存 Manifest 身份而远端缺失，只有更新时间明确变晚时提示可能更新，否则返回未知。补给站比较 `contentVersion`、`versionId` 与 Manifest ID。补给站新版令牌使用 `wrev2`，仍兼容读取旧 `wrev1`。已保存的身份字段若远端缺失、旧历史无版本基线或字段无法比较，均显示“无法确认”。检查不会自动覆盖本地文件。
 - 已完成下载记录提供逐文件分享入口（最多显示前 3 个文件），并新增“导出完整 Mod ZIP”，可将该记录追踪的全部文件打包后通过 iOS 分享面板导出。
-- ZIP 使用流式写入和 CRC32 前后核验；保留 Mod 内部相对路径和 UTF-8 文件名，不包含 App 的 Downloads/item 前缀。当前为 STORE 无压缩 ZIP32，归档数据上限 2 GiB，不支持 ZIP64。
+- ZIP 使用流式写入和 CRC32 前后核验；保留 Mod 内部相对路径和 UTF-8 文件名，不包含 App 的 Downloads/item 前缀。当前为 STORE 无压缩 ZIP32；2 GiB 限制针对所有 Mod 原始文件的合计大小，不是最终 ZIP 文件大小；不支持 ZIP64.
 - 导出只使用该历史记录登记的普通文件；拒绝路径穿越、符号链接、跨下载目录混合打包和超限归档。ZIP 暂存于应用临时目录，完成后可通过系统分享。
 - 删除历史时，只清理受该记录追踪的文件和空目录；保留共享目录、无关下载和未记录文件。
 - 历史路径的读取、登记和删除会拒绝符号链接路径，避免内部链接把操作转向另一份文件。路径检查采用逐组件 `lstat`；它不是对所有并发路径替换（TOCTOU）竞态的原子防护。
