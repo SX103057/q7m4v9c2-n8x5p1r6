@@ -6,7 +6,7 @@
 
 - 当前工作仓库：<https://github.com/SX103057/q7m4v9c2-n8x5p1r6>；默认分支为 `main`。
 - 当前开发分支：`feat/pics-workshop-depot-integrated`。PR [#2](https://github.com/SX103057/q7m4v9c2-n8x5p1r6/pull/2) 仍为 Draft / Open / Unmerged；未经明确授权不合并、不修改 `main`。
-- 当前 `main` HEAD：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`；本开发分支 HEAD：`57fc04e1ac88fe6b037a9bf09cb3d6c950ca10c1`。
+- 当前 `main` HEAD：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`；工作分支最新 HEAD 请以 PR [#2](https://github.com/SX103057/q7m4v9c2-n8x5p1r6/pull/2) 实时显示为准。
 - **最近成功 CI：Run #663**（commit `57fc04e1`）。iOS Release 构建成功；88 项 Smoke Tests 全部通过；本地 HTTP 下载进度/取消测试通过；Steam 目录、PICS AppInfo、匿名 CM、STS2 工坊浏览/依赖、补给站目录/详情/下载描述符在线探测通过。手动启用的 Supply Station UGC 实际文件传输步骤为 skipped，不能将其记为本次 Run 已验证。
 - Run [#662](https://github.com/SX103057/q7m4v9c2-n8x5p1r6/actions/runs/50939920164) 已成功验证任务重启恢复逻辑和旧版历史 JSON 兼容；Run [#660](https://github.com/SX103057/q7m4v9c2-n8x5p1r6/actions/runs/50938100705) 已成功验证历史删除 journal 与失败恢复。这些是 CI/Smoke Test 结果，不替代 iPad 真机验收。
 - 最新未签名 IPA：[Artifact #17498867980](https://github.com/SX103057/q7m4v9c2-n8x5p1r6/actions/runs/50943502890/artifacts/17498867980)，大小 1,601,399 bytes；上传 ZIP SHA-256：`7b39f999c86e537c375bb3a095ab4baac7f75816af9cfd1caa5f842b3199cfec`；到期时间为 2026-12-29 01:23:19 UTC。该产物对应应用 SHA `57fc04e1ac88fe6b037a9bf09cb3d6c950ca10c1`，安装前必须签名。
@@ -23,6 +23,7 @@
 - 历史记录默认上限仍为 100 条；达到上限后，新下载会在网络请求前被阻止并提示用户整理历史。历史上限导致旧文件失去管理入口的问题仍待确定保留策略，不能默默丢索引或未经确认删除用户文件。
 - ZIP 导出已由 Run #663 验证：`maximumPayloadBytes` 限制所有 Mod 原始文件的合计大小，默认 2 GiB，不是最终 ZIP 文件总大小。当前使用 STORE 无压缩 ZIP32，封装开销可能使最终 ZIP 略大于 2 GiB；不支持 ZIP64。导出还会校验 CRC32，并拒绝路径穿越、符号链接、跨下载目录混合打包和超限输入文件。
 - 仓库目前为 **Public**，尚未指定项目许可证。公开仓库提交前继续检查密钥、账号凭据和私人数据。
+
 本节是当前状态的权威摘要。下方带有更早日期的验证记录属于历史快照；发生冲突时，以本节、对应日期的项目补充文档和 GitHub 当前分支/Actions 状态为准。
 
 ## Workshop 浏览与排序
