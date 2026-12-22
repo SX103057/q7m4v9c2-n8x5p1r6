@@ -1388,6 +1388,7 @@ enum ManifestParserSmokeTests {
         ).load()
         precondition(entries.count == 1, "legacy history row without a version key was not decoded")
         precondition(entries[0].version == nil, "legacy history row unexpectedly acquired a version baseline")
+        precondition(entries[0].downloadTaskID == nil, "legacy history row without task ID was not decoded as nil")
 
         let remoteVersion = DownloadHistoryRevisionToken.supplyStation(
             contentVersion: "revision-current",
@@ -2198,7 +2199,7 @@ enum ManifestParserSmokeTests {
     private static func testDownloadTaskCompletionRecovery() throws {
         let fileManager = FileManager.default
         let root = fileManager.temporaryDirectory
-            .appendingPathComponent("WorkshopDownloader-TaskCompletionRecovery-\\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("WorkshopDownloader-TaskCompletionRecovery-\(UUID().uuidString)", isDirectory: true)
         let documents = root.appendingPathComponent("Documents", isDirectory: true)
         let support = root.appendingPathComponent("ApplicationSupport", isDirectory: true)
         defer { try? fileManager.removeItem(at: root) }
@@ -2257,7 +2258,7 @@ enum ManifestParserSmokeTests {
             folderName: String
         ) throws -> DownloadHistoryEntry {
             let directory = documents.appendingPathComponent(
-                "Downloads/TaskRecovery-\\(folderName)",
+                "Downloads/TaskRecovery-\(folderName)",
                 isDirectory: true
             )
             try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -2266,7 +2267,7 @@ enum ManifestParserSmokeTests {
             return try historyStore.record(
                 source: source,
                 sourceItemID: publishedFileID,
-                title: "History \\(publishedFileID)",
+                title: "History \(publishedFileID)",
                 appID: "2868840",
                 publishedFileID: publishedFileID,
                 taskID: taskID,
