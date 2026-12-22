@@ -167,6 +167,7 @@ struct SupplyStationDownloadTaskHandler: DownloadTaskSourceHandler {
                 ),
                 appID: appIDString,
                 publishedFileID: publishedFileID,
+                taskID: record.id,
                 method: method,
                 fileURLs: fileURLs,
                 documentsDirectory: documentsDirectory

@@ -327,6 +327,7 @@ struct SteamAnonymousDownloadTaskHandler: DownloadTaskSourceHandler {
             ? (record.steamManifestID ?? item.manifestID)
             : item.manifestID
         let historyWarning = recordCompletedDownload(
+            taskID: record.id,
             for: item,
             method: record.method,
             manifestID: historyManifestID,
@@ -365,6 +366,7 @@ struct SteamAnonymousDownloadTaskHandler: DownloadTaskSourceHandler {
     }
 
     private func recordCompletedDownload(
+        taskID: UUID,
         for item: SteamWorkshopItemDetails,
         method: DownloadHistoryMethod,
         manifestID: UInt64?,
@@ -387,6 +389,7 @@ struct SteamAnonymousDownloadTaskHandler: DownloadTaskSourceHandler {
                 ),
                 appID: item.appID,
                 publishedFileID: item.publishedFileID,
+                taskID: taskID,
                 method: method,
                 fileURLs: fileURLs,
                 documentsDirectory: documentsDirectory

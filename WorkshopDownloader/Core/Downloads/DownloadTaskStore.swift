@@ -316,19 +316,41 @@ struct DownloadTaskStore {
         return Self.sorted(records)
     }
 
-    /// This release does not replay work automatically; queued/running entries become interrupted on launch.
-    func recoverAfterRelaunch(at date: Date = Date()) throws -> [DownloadTaskRecord] {
+    /// Queued tasks are interrupted on launch. A running task is restored as completed
+    /// only when its exact task ID and source-qualified Workshop identity exist in history.
+    func recoverAfterRelaunch(
+        historyEntries: [DownloadHistoryEntry] = [],
+        at date: Date = Date()
+    ) throws -> [DownloadTaskRecord] {
         var records = try load()
         var changed = false
-        for index in records.indices where records[index].status == .queued || records[index].status == .running {
-            let wasQueued = records[index].status == .queued
-            records[index].status = .interrupted
-            records[index].updatedAt = date
-            records[index].errorMessage = wasQueued
-                ? "应用关闭时任务尚未开始；重新执行时会从头下载。"
-                : "应用上次未正常完成任务；重新执行时会从头下载。"
-            changed = true
+
+        for index in records.indices {
+            switch records[index].status {
+            case .queued:
+                records[index].status = .interrupted
+                records[index].updatedAt = date
+                records[index].errorMessage = "应用关闭时任务尚未开始；重新执行时会从头下载。"
+                changed = true
+
+            case .running:
+                if Self.hasMatchingTaskHistory(for: records[index], in: historyEntries) {
+                    records[index].status = .completed
+                    records[index].updatedAt = date
+                    records[index].errorMessage = nil
+                    records[index].failureKind = nil
+                } else {
+                    records[index].status = .interrupted
+                    records[index].updatedAt = date
+                    records[index].errorMessage = "应用上次未正常完成任务；重新执行时会从头下载。"
+                }
+                changed = true
+
+            case .completed, .failed, .cancelled, .interrupted:
+                continue
+            }
         }
+
         if changed { try save(records) }
         return Self.sorted(records)
     }
@@ -368,6 +390,25 @@ struct DownloadTaskStore {
             throw error
         } catch {
             throw DownloadTaskStoreError.storageUnavailable
+        }
+    }
+
+    /// Startup recovery requires an exact task ID plus source-qualified Workshop identity.
+    /// Legacy history without downloadTaskID can never be used to promote a running task.
+    static func hasMatchingTaskHistory(
+        for record: DownloadTaskRecord,
+        in entries: [DownloadHistoryEntry]
+    ) -> Bool {
+        guard let appID = record.appID,
+              let publishedFileID = record.publishedFileID else {
+            return false
+        }
+        return entries.contains { entry in
+            entry.downloadTaskID == record.id
+                && entry.source == record.source
+                && entry.sourceItemID == record.sourceItemID
+                && entry.appID == appID
+                && entry.publishedFileID == publishedFileID
         }
     }
 

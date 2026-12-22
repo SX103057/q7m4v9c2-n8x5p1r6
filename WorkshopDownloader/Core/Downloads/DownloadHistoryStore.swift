@@ -216,6 +216,7 @@ enum DownloadHistoryRevisionToken {
 
 struct DownloadHistoryEntry: Identifiable, Codable, Equatable {
     let id: UUID
+    let downloadTaskID: UUID?
     let source: WorkshopSourceKind
     let sourceItemID: String
     let title: String
@@ -669,6 +670,7 @@ struct DownloadHistoryStore {
         version: String? = nil,
         appID: String? = nil,
         publishedFileID: String? = nil,
+        taskID: UUID? = nil,
         method: DownloadHistoryMethod,
         fileURLs: [URL],
         documentsDirectory: URL,
@@ -720,6 +722,7 @@ struct DownloadHistoryStore {
 
         let entry = DownloadHistoryEntry(
             id: UUID(),
+            downloadTaskID: taskID,
             source: source,
             sourceItemID: cleanSourceItemID,
             title: cleanTitle,

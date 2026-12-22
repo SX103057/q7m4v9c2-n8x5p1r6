@@ -136,6 +136,7 @@ enum ManifestParserSmokeTests {
         try runSmokeTest("testLiveProbeOutputCleanup") { try testLiveProbeOutputCleanup() }
         try runSmokeTest("testDownloadArchiveExporter") { try testDownloadArchiveExporter() }
         try runSmokeTest("testDownloadTaskStore") { try testDownloadTaskStore() }
+        try runSmokeTest("testDownloadTaskCompletionRecovery") { try testDownloadTaskCompletionRecovery() }
         try runSmokeTest("testCompletedTaskHistoryMatchesSource") { try testCompletedTaskHistoryMatchesSource() }
         try runSmokeTest("testDownloadOutputDirectoryCleanup") { try testDownloadOutputDirectoryCleanup() }
         try runSmokeTest("testPrerequisiteDownloadPlanStore") { try testPrerequisiteDownloadPlanStore() }
@@ -198,7 +199,7 @@ enum ManifestParserSmokeTests {
         try runSmokeTest("testManifestZIPRejectsCorruptCRC") { try testManifestZIPRejectsCorruptCRC() }
         try runSmokeTest("testManifestZIPRejectsMultipleEntries") { try testManifestZIPRejectsMultipleEntries() }
 
-        print("Steam depot parsing, AppInfo/PICS fixtures, chunk decoding, disk-backed cancellable writers, download progress, persistent multi-source history, persistent FIFO task selection and removal, localized Workshop descriptions, CDN/CM protocol, Steam browse relevance/sort, recursive Workshop prerequisites with total-deadline bounds, Supply Station catalog, UGC CDN token refresh, end-to-end file assembly and content-version refresh protection, in-flight cancellation, diagnostic redaction, contextual Steam transport errors and ZIP: 87 smoke tests passed")
+        print("Steam depot parsing, AppInfo/PICS fixtures, chunk decoding, disk-backed cancellable writers, download progress, persistent multi-source history, persistent FIFO task selection and removal, localized Workshop descriptions, CDN/CM protocol, Steam browse relevance/sort, recursive Workshop prerequisites with total-deadline bounds, Supply Station catalog, UGC CDN token refresh, end-to-end file assembly and content-version refresh protection, in-flight cancellation, diagnostic redaction, contextual Steam transport errors and ZIP: 88 smoke tests passed")
 
         if CommandLine.arguments.contains("--live-directory-probe") {
             try await runLiveDirectoryProbe()
@@ -1214,6 +1215,7 @@ enum ManifestParserSmokeTests {
 
         let installedHistory = DownloadHistoryEntry(
             id: UUID(),
+            downloadTaskID: nil,
             source: .steamAnonymous,
             sourceItemID: "100",
             title: "Installed prerequisite",
@@ -1229,6 +1231,7 @@ enum ManifestParserSmokeTests {
         )
         let otherAppHistory = DownloadHistoryEntry(
             id: UUID(),
+            downloadTaskID: nil,
             source: .steamAnonymous,
             sourceItemID: "400",
             title: "Same Workshop ID, different AppID",
@@ -1244,6 +1247,7 @@ enum ManifestParserSmokeTests {
         )
         let otherSourceHistory = DownloadHistoryEntry(
             id: UUID(),
+            downloadTaskID: nil,
             source: .supplyStation,
             sourceItemID: "500",
             title: "Same Workshop identity, different source",
@@ -2191,6 +2195,138 @@ enum ManifestParserSmokeTests {
         }
     }
 
+    private static func testDownloadTaskCompletionRecovery() throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory
+            .appendingPathComponent("WorkshopDownloader-TaskCompletionRecovery-\\(UUID().uuidString)", isDirectory: true)
+        let documents = root.appendingPathComponent("Documents", isDirectory: true)
+        let support = root.appendingPathComponent("ApplicationSupport", isDirectory: true)
+        defer { try? fileManager.removeItem(at: root) }
+
+        let taskStore = DownloadTaskStore(
+            fileManager: fileManager,
+            directoryURL: support,
+            maximumEntries: 10
+        )
+        let historyStore = DownloadHistoryStore(
+            fileManager: fileManager,
+            directoryURL: support.appendingPathComponent("History", isDirectory: true)
+        )
+
+        func makeRunningTask(
+            source: WorkshopSourceKind,
+            publishedFileID: String,
+            title: String
+        ) throws -> DownloadTaskRecord {
+            let queued = try taskStore.enqueue(
+                source: source,
+                sourceItemID: publishedFileID,
+                title: title,
+                appID: "2868840",
+                publishedFileID: publishedFileID,
+                method: source == .steamAnonymous ? .directFile : .other
+            )
+            return try taskStore.transition(id: queued.id, to: .running)
+        }
+
+        let successfulTask = try makeRunningTask(
+            source: .supplyStation,
+            publishedFileID: "7001",
+            title: "Successful task"
+        )
+        let duplicateTask = try makeRunningTask(
+            source: .supplyStation,
+            publishedFileID: "7001",
+            title: "Same Mod, different task"
+        )
+        let legacyTask = try makeRunningTask(
+            source: .supplyStation,
+            publishedFileID: "7002",
+            title: "Legacy history task"
+        )
+        let crossSourceTask = try makeRunningTask(
+            source: .steamAnonymous,
+            publishedFileID: "7003",
+            title: "Different source task"
+        )
+
+        func recordFixture(
+            taskID: UUID?,
+            source: WorkshopSourceKind,
+            publishedFileID: String,
+            folderName: String
+        ) throws -> DownloadHistoryEntry {
+            let directory = documents.appendingPathComponent(
+                "Downloads/TaskRecovery-\\(folderName)",
+                isDirectory: true
+            )
+            try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+            let payload = directory.appendingPathComponent("mod.bin")
+            try Data("task-recovery-payload".utf8).write(to: payload)
+            return try historyStore.record(
+                source: source,
+                sourceItemID: publishedFileID,
+                title: "History \\(publishedFileID)",
+                appID: "2868840",
+                publishedFileID: publishedFileID,
+                taskID: taskID,
+                method: source == .steamAnonymous ? .directFile : .other,
+                fileURLs: [payload],
+                documentsDirectory: documents
+            )[0]
+        }
+
+        let successfulHistory = try recordFixture(
+            taskID: successfulTask.id,
+            source: .supplyStation,
+            publishedFileID: "7001",
+            folderName: "success"
+        )
+        let legacyHistory = try recordFixture(
+            taskID: nil,
+            source: .supplyStation,
+            publishedFileID: "7002",
+            folderName: "legacy"
+        )
+        // Same task ID but a different source must not prove the Steam task complete.
+        let wrongSourceHistory = try recordFixture(
+            taskID: crossSourceTask.id,
+            source: .supplyStation,
+            publishedFileID: "7003",
+            folderName: "wrong-source"
+        )
+
+        precondition(successfulHistory.downloadTaskID == successfulTask.id,
+                     "task ID was not persisted with the completed history entry")
+        precondition(legacyHistory.downloadTaskID == nil,
+                     "history records created without a task ID must remain legacy-compatible")
+
+        let historyEntries = try historyStore.load(documentsDirectory: documents)
+        let recovered = try taskStore.recoverAfterRelaunch(
+            historyEntries: historyEntries,
+            at: Date(timeIntervalSince1970: 500)
+        )
+        let statusByID = Dictionary(uniqueKeysWithValues: recovered.map { ($0.id, $0.status) })
+
+        precondition(statusByID[successfulTask.id] == .completed,
+                     "running task with its exact completed history was not restored as completed")
+        precondition(statusByID[duplicateTask.id] == .interrupted,
+                     "another task for the same Mod was incorrectly promoted to completed")
+        precondition(statusByID[legacyTask.id] == .interrupted,
+                     "legacy history without a task ID was incorrectly used as completion proof")
+        precondition(statusByID[crossSourceTask.id] == .interrupted,
+                     "history from another source was incorrectly used as completion proof")
+        precondition(
+            recovered.first(where: { $0.id == successfulTask.id })?.errorMessage == nil,
+            "successfully recovered task retained an interruption warning"
+        )
+        precondition(
+            recovered.first(where: { $0.id == duplicateTask.id })?.errorMessage?.contains("从头下载") == true,
+            "unverified running task did not retain the restart explanation"
+        )
+        _ = wrongSourceHistory
+    }
+
     private static func testCompletedTaskHistoryMatchesSource() throws {
         let now = Date(timeIntervalSince1970: 1_765_000_000)
         let steamTask = DownloadTaskRecord(
@@ -2231,6 +2367,7 @@ enum ManifestParserSmokeTests {
         )
         let steamHistory = DownloadHistoryEntry(
             id: UUID(),
+            downloadTaskID: nil,
             source: .steamAnonymous,
             sourceItemID: "123456",
             title: "Steam copy",

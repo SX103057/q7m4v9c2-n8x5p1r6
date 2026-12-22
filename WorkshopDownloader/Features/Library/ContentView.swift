@@ -1700,7 +1700,8 @@ struct ContentView: View {
         guard !didRestoreTaskState else { return }
         didRestoreTaskState = true
         do {
-            downloadTasks = try taskStore.recoverAfterRelaunch()
+            let recoveryHistory = historyLoadError == nil ? downloadHistory : []
+            downloadTasks = try taskStore.recoverAfterRelaunch(historyEntries: recoveryHistory)
             taskStoreError = nil
             reconcileCompletedTasksWithHistory()
         } catch {
