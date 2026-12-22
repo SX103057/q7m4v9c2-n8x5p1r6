@@ -1296,6 +1296,10 @@ enum SteamCMMessageBuilder {
     // EOSType.IOSUnknown from SteamKit/Steam's current public enum definitions.
     static let iosUnknownOSType: Int32 = -600
     static let anonymousSteamID: UInt64 = (UInt64(1) << 56) | (UInt64(10) << 52)
+    // SteamKit uses the public-universe Individual account with account ID 0
+    // and DesktopInstance (1) for the initial authenticated LogOn header.
+    static let authenticatedLogonInitialSteamID: UInt64 =
+        (UInt64(1) << 56) | (UInt64(1) << 52) | (UInt64(1) << 32)
 
     // Use a stable demo identity, not hardware-derived identifiers.
     // Steam's protocol expects the legacy and nested obfuscated IPv4 fields.
@@ -1378,15 +1382,15 @@ enum SteamCMMessageBuilder {
         // Never include this value in diagnostics or metadata.
         body.append(SteamProtobufMessage.fieldString(108, account.refreshToken))
 
-        // SteamKit constructs a zero-account Individual SteamID for the initial
-        // token-based logon; Steam returns the actual SteamID in LogOnResponse.
-        // SteamKit logs on with a zero account ID and default instance (0)
-        // until Steam returns the authenticated SteamID in ClientLogonResponse.
-        let initialSteamID = account.steamID64
-            ?? ((UInt64(1) << 56) | (UInt64(1) << 52))
+        // SteamKit constructs the initial authenticated SteamID from account ID 0
+        // and DesktopInstance (1). The real SteamID is assigned after LogOnResponse.
+        // A previously stored SteamID must not alter this initial header.
         return try SteamCMPacketCodec.encode(
             messageID: messageClientLogon,
-            header: SteamCMMessageHeader(steamID: initialSteamID, clientSessionID: 0),
+            header: SteamCMMessageHeader(
+                steamID: authenticatedLogonInitialSteamID,
+                clientSessionID: 0
+            ),
             body: body
         )
     }
