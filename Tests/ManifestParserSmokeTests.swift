@@ -1019,7 +1019,7 @@ enum ManifestParserSmokeTests {
     private static func testDownloadHistoryDeletionRecovery() throws {
         let fileManager = FileManager.default
         let root = fileManager.temporaryDirectory
-            .appendingPathComponent("WorkshopDownloader-History-DeletionRecovery-\\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("WorkshopDownloader-History-DeletionRecovery-\(UUID().uuidString)", isDirectory: true)
         let documents = root.appendingPathComponent("Documents", isDirectory: true)
         let support = root.appendingPathComponent("ApplicationSupport", isDirectory: true)
         defer { try? fileManager.removeItem(at: root) }
