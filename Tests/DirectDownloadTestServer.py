@@ -83,6 +83,16 @@ class Handler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             except (BrokenPipeError, ConnectionResetError, OSError):
                 return
+        elif self.path == "/partial.bin":
+            payload = b"P" * 512
+            self.send_response(206)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Range", "bytes 0-511/1024")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            self._write(payload)
         elif self.path == "/not-found.bin":
             payload = b"not found"
             self.send_response(404)

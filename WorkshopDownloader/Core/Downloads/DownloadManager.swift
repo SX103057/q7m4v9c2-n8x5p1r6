@@ -74,6 +74,7 @@ enum DirectDownloadError: Error, LocalizedError {
     case invalidOutputDirectory
     case insecureURL
     case redirectRejected
+    case partialContentNotSupported
     case fileSizeMismatch(expected: Int64, actual: Int64)
 
     var errorDescription: String? {
@@ -86,6 +87,8 @@ enum DirectDownloadError: Error, LocalizedError {
             return "此下载来源要求 HTTPS 地址，已停止请求。"
         case .redirectRejected:
             return "下载服务器尝试跳转到其他来源，已阻止以免泄露临时授权参数。"
+        case .partialContentNotSupported:
+            return "下载服务器返回了部分内容（HTTP 206）；当前不支持分段直链，已停止保存。"
         case .fileSizeMismatch(let expected, let actual):
             return "下载文件大小与来源声明不一致（应为 \(expected) 字节，实际收到 \(actual) 字节），已丢弃文件。"
         }
@@ -239,6 +242,11 @@ private final class DownloadProgressDelegate: NSObject, URLSessionDataDelegate, 
     ) {
         guard let response = response as? HTTPURLResponse else {
             record(error: WorkshopSourceError.invalidResponse)
+            completionHandler(.cancel)
+            return
+        }
+        if response.statusCode == 206 {
+            record(error: DirectDownloadError.partialContentNotSupported)
             completionHandler(.cancel)
             return
         }

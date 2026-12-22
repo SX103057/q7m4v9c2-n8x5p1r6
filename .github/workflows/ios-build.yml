@@ -112,6 +112,7 @@ jobs:
             --direct-download-probe "http://127.0.0.1:$PORT/fixture.bin" \
             --direct-download-cancel-probe "http://127.0.0.1:$PORT/slow.bin" \
             --direct-download-status-probe "http://127.0.0.1:$PORT/not-found.bin" \
+            --direct-download-partial-probe "http://127.0.0.1:$PORT/partial.bin" \
             --direct-download-limit-probe "http://127.0.0.1:$PORT/" \
             --bounded-response-probe "http://127.0.0.1:$PORT/"
 

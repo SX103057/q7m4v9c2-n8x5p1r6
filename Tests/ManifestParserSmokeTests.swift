@@ -250,6 +250,10 @@ enum ManifestParserSmokeTests {
            let url = URL(string: value) {
             try await runDirectDownloadHTTPErrorProbe(url)
         }
+        if let value = argumentValue(after: "--direct-download-partial-probe"),
+           let url = URL(string: value) {
+            try await runDirectDownloadPartialResponseProbe(url)
+        }
         if let value = argumentValue(after: "--direct-download-limit-probe"),
            let url = URL(string: value) {
             try await runDirectDownloadLimitProbe(url)
@@ -3534,6 +3538,42 @@ enum ManifestParserSmokeTests {
         let stagingFilesAfter = try directDownloadStagingFiles()
         precondition(stagingFilesAfter == stagingFilesBefore, "HTTP error left a staging file")
         print("DIRECT DOWNLOAD HTTP 404 rejection + cleanup succeeded")
+    }
+
+    @MainActor
+    private static func runDirectDownloadPartialResponseProbe(_ remoteURL: URL) async throws {
+        let stagingFilesBefore = try directDownloadStagingFiles()
+        let fileName = "WorkshopDownloader-partial-response-\(UUID().uuidString).bin"
+        let expectedMessage = DirectDownloadError.partialContentNotSupported.errorDescription ?? ""
+        precondition(expectedMessage.contains("HTTP 206"), "partial-response error must explain the rejected status")
+
+        do {
+            let unexpectedURL = try await DownloadManager().download(
+                from: remoteURL,
+                suggestedFileName: fileName
+            )
+            try? FileManager.default.removeItem(at: unexpectedURL)
+            preconditionFailure("HTTP 206 partial content was incorrectly accepted as a complete download")
+        } catch DirectDownloadError.partialContentNotSupported {
+            // Expected: this downloader does not request or reassemble HTTP byte ranges.
+        }
+
+        let documentsDirectory = try FileManager.default.url(
+            for: .documentDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+        let publishedURL = documentsDirectory
+            .appendingPathComponent("Downloads", isDirectory: true)
+            .appendingPathComponent(fileName)
+        precondition(
+            !FileManager.default.fileExists(atPath: publishedURL.path),
+            "HTTP 206 response was published as a completed file"
+        )
+        let stagingFilesAfter = try directDownloadStagingFiles()
+        precondition(stagingFilesAfter == stagingFilesBefore, "HTTP 206 rejection left a staging file")
+        print("DIRECT DOWNLOAD HTTP 206 partial response rejected + no-file/staging cleanup succeeded")
     }
 
     private static func testVerifiedFileWriterAndCollisionProtection() throws {
