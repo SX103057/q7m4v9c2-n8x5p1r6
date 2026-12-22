@@ -74,7 +74,7 @@
 - 一次逻辑改动尽量合并成一个原子提交，避免逐文件提交造成多个互相竞争的 Actions。更新分支前必须先读取最新 main SHA，并用 expected SHA 防止覆盖其他提交。
 - GitHub 写入建议流程：创建 blobs → 基于最新 base tree 创建 tree → 创建 commit → 使用 expected SHA 更新 main ref → 验证 branch tree → 检查 Actions。
 
-## 5. 当前已实现内容（截至 2026-12-10；以当前功能分支代码和对应验证为准）
+## 5. 当前已实现内容（截至 2026-12-23；以当前功能分支代码和对应验证为准）
 
 ### 浏览、搜索与详情
 
@@ -114,9 +114,14 @@
 ### 当前验证与仓库状态
 
 - 工作仓库：`https://github.com/SX103057/q7m4v9c2-n8x5p1r6`；默认分支 `main` 当前 SHA 为 `f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。
-- 功能分支：`feat/pics-workshop-depot-integrated`。最新完整通过 CI 的应用 SHA 为 `890b32729ddbe17b570289068f94faa244037cd6`（CI #651）：根目录 `Downloads` 先做 `lstat` 检查、缺失时用 POSIX `mkdir` 原子创建，拒绝目标已存在及悬空的符号链接；Steam / 补给站任务目录仍以独占 `mkdir` 预留，下载器只接受真实已预留目录。其后代码分支 HEAD 为 `bbda923aed82419d8040fd0f4fb11e0eaf1602df`，增加 ZIP 后台导出与历史删除并发时的临时文件清理保护；CI #652 已触发但当前 queued，尚未验证。分支 HEAD 会随文档提交移动，改代码前必须读取 GitHub 当前 branch ref。
-- CI #651 成功：iOS Release build、85 项 Smoke Tests、本地 HTTP 进度/取消集成测试、Steam / PICS / CM / STS2 / 补给站目录/详情/descriptor 在线探测通过。手动真实 Supply Station UGC 文件传输被跳过。
-- iPad 已验收：Steam 7 / 30 / 365 天排序和分页；补给站第 1、2 页预览图 Steam CM fallback 30/30；大型 STS2 Mod `3829924471`（用户此前测试）；前置依赖 UI 下载流程（用户此前测试）。这些项目不得因旧文档记录而重复列为必测。Steam QR 登录协议和版本候选解析有 CI 覆盖，但尚未把真实账号登录、登录后授权下载及历史版本选择的完整设备表现标为实机通过。
+- 功能分支：`feat/pics-workshop-depot-integrated`；PR [#2](https://github.com/SX103057/q7m4v9c2-n8x5p1r6/pull/2) 仍为 Draft / Open / Unmerged。当前最新应用代码 SHA 为 `80224e127250af74135ee92f71e90928bfc619bd`，已由 [CI Run #669](https://github.com/SX103057/q7m4v9c2-n8x5p1r6/actions/runs/51191914739) 完整验证；分支后续可能只推进文档提交，代码验证应以该应用 SHA 和对应 Actions 为准。当前 `main` HEAD 仍为 `f01900b5d8be74e34fc3ac2f611a430ef0d77e97`，未经明确授权不得修改或合并。
+- **CI Run #669 成功：** Xcode generic iOS Release build 成功；88 项 Smoke Tests 全部通过；HTTP 直链进度/取消/状态/上限集成测试通过；Steam CM 目录、PICS AppInfo、匿名 CM、STS2 Manifest / Workshop browse / search / dependencies、Minty prerequisite、Supply Station 目录/详情/descriptor 在线探测步骤均成功。手动 UGC 文件传输步骤是 skipped，本轮不计为新的端到端 UGC 文件下载验证。
+- **HTTP 206 部分响应修复已验证：** 普通直链下载器现在拒绝 HTTP 206，因为当前路径不实现 Range 请求和 Content-Range 重组。Run #669 本地服务器探针确认返回部分内容时不发布最终文件，也不遗留 staging 文件。此前 ZIP32 classic EOCD sentinel 边界修复由 Run #664 成功验证；Run #669 的完整 Smoke Tests 继续通过。
+- **PICS AppInfo 网络恢复改造已验证编译与现有探针：** 一次请求总预算 40 秒、CM 目录请求最多 3 秒、单个 CM 候选最多 15 秒；优先近期实际成功的测量节点，再用 Steam 当前目录的跨区域交错节点，并在前两个目录节点之后提前尝试备用节点。传输异常时清除失效的成功节点缓存；Steam 明确登录拒绝、服务拒绝或 PICS AccessDenied 仍按原规则停止，不通过换节点绕过授权。已为截止时间和候选顺序增加 Smoke Tests。
+- **PICS 在线结果边界：** Run #669 的多 AppID 探针 10/10 成功取得公开 AppInfo，且记录了实际成功节点及耗时；STS2 AppID `2868840` 与《杀戮尖塔》AppID `646570` 的 `workshopdepot` 均解析为各自 AppID。但本轮两者的 `workshopBranchManifestCount=0`，`common.FreeToDownload` 缺失；这不等于已验证到分支 Manifest 映射。CI 运行在 GitHub runner，也不等于中国大陆 iPad 网络的直连验收。
+- **88 项 Smoke Tests：** 包括 PICS deadline/candidate selection、ZIP/ZIP32、Steam 协议、下载任务与历史、Supply Station UGC/DIRECT fixture、文件校验及安全边界。具体 Run #669 日志中输出了 `88 smoke tests passed`。
+- **最新未签名 IPA：** [Run #669 Artifact #17605491337](https://github.com/SX103057/q7m4v9c2-n8x5p1r6/actions/runs/51191914739/artifacts/17605491337)，上传 ZIP 大小 1,609,443 bytes，SHA-256 `0a01599e14bc2f9ba35955227f562141cdeb18899764181b0a6123471abd8830`，到期时间 2026-12-29 23:10:04 UTC。该产物对应应用代码 SHA `80224e127250af74135ee92f71e90928bfc619bd`，安装前必须由用户使用自己的合法签名方式签名。
+- iPad 已验收：Steam 7 / 30 / 365 天排序和分页；补给站第 1、2 页预览图 Steam CM fallback 30/30；大型 STS2 Mod `3829924471`；前置依赖下载与继续主 Mod 流程。没有具体回归时不重复测试这些项目。
 - **历史容量策略（已由 CI #624 验证，SHA `0584f9d`）：** `DownloadHistoryStore` 默认仍为 100 条；到达上限会在下载前以明确错误阻止新任务，`load()` 保留并显示已有所有记录，不再 `.prefix(maximumEntries)` 隐藏旧索引，`record()` 不再替换最旧条目。用户删除历史时才会删除该条目追踪的本地文件。旧版本已经丢失索引的目录无法从旧 JSON 自动恢复；不能自动清理这些未知归属的文件。
 - **已由 CI #614 验证：** 已完成任务与历史记录核对现在同时比较来源、AppID 和 PublishedFileID；Steam QR 挑战 URL 拒绝非默认 HTTPS 端口；Steam 账号会话 Vault 将 Keychain 读取、写入和清除串行化，避免清除后旧读取结果重新缓存。
 - **已由 CI #646 验证：** 下载文件已成功落盘、但历史索引写入失败时，执行结果会携带固定且不含 URL/凭据的警告；完成任务保留该警告并跨重启显示，不因没有历史条目而被自动清理，也不会被任务容量回收。用户可以选择只移除任务提示，文件不删除。
@@ -167,17 +172,17 @@
 - 所有“国内直连”结论都必须有具体网络、时间和请求结果作为依据。
 - 上游代码升级或协议变化时，重新核对许可、diff、构建、测试和错误处理。
 
-## 9. 当前下一步优先级（截至 2026-12-10）
+## 9. 当前下一步优先级（截至 2026-12-23）
 
-1. **完成 PR #2 全量代码审查。** 重点检查下载状态机、Steam / Supply Station 来源隔离、授权和错误边界、历史持久化、文件组装、ZIP 导出；CI 通过不等于完成逐段审查。
-2. **历史记录写入失败恢复已完成。** 下载文件成功但历史 JSON 写入失败时，已完成任务保留固定警告并跨重启显示，不被无历史记录对账或任务容量回收淘汰；用户移除提示不会删除文件。CI #646 已验证。
-3. **完成定向实机验收。** Steam QR 登录/清除/可选记住会话；AuthorSnapshot / ChangeHistory 历史版本候选选择与实际 Manifest 下载；版本检查；ZIP 分享 / Files 保存 / A-B Mod 内容身份；Supply Station 分页；DIRECT 模式真实文件下载。
-4. **保持 PR 状态不变。** PR #2 继续 Draft / Open / Unmerged；不要合并、关闭或修改 `main`，除非用户明确授权。
-5. **发布前仓库检查。** 仓库是 Public；检查密钥、账号凭据、个人数据和不应公开的日志。明确项目许可证和第三方代码声明。
-6. **暂缓非必要新功能。** 自动下载前置、合集/批量下载、暂停/断点续传、并发下载、VZd/VSZd 增量补丁不是当前 PR 的必要条件。
+1. **完成 PR #2 全量代码审查。** CI #669 已通过，但仍需逐段审查下载状态机、Steam / Supply Station 来源隔离、授权和错误边界、历史持久化、文件组装、ZIP 导出及安全路径处理。保持 Draft / Open，不合并。
+2. **进行中国大陆 iPad 直连验收。** 本轮 PICS 在线成功是在 GitHub runner 上发生的，不能代替用户目标网络。应在用户实际使用的网络环境记录 CM 目录获取、测量节点、TLS/WS、匿名 Logon、AppInfo 与实际错误时延；不使用外部代理绕行，也不固定强制某一区域节点。
+3. **完成定向设备验收。** Steam QR 登录/清除/可选记住会话；AuthorSnapshot / ChangeHistory 历史版本候选选择与实际 Manifest 下载；版本检查；ZIP 分享 / Files 保存 / A-B Mod 内容身份；Supply Station 分页滚动；DIRECT 模式真实文件下载。
+4. **明确 PICS 映射边界。** Run #669 成功读取 STS2 与《杀戮尖塔》公开 AppInfo，取得 `workshopdepot`；但两者 branch manifest count 为 0，不能假定分支映射已经可用。下一次应在不改变授权策略的前提下，追查 AppInfo 字段缺失是否为 Steam 返回数据本身、请求类型或解析器遗漏，并以真实原始响应 fixture 验证。
+5. **Supply Station 真实传输补充验收。** 本轮 CI 的人工 UGC 文件传输步骤跳过；已有历史 iPad UGC 真实传输通过记录。DIRECT 模式仍缺真实文件端到端验收。
+6. **发布前仓库检查。** 仓库是 Public；检查密钥、账号凭据、私人数据和不应公开的日志；确定项目许可证和第三方声明。
+7. **暂缓非必要新功能。** 自动下载前置、合集/批量下载、暂停/断点续传、并发下载、VZd/VSZd 增量补丁不是当前 PR 的必要条件。
 
 执行原则：只补真实缺陷和必要验收；不重复已完成的 Steam 排序、图片 fallback、大型 Mod `3829924471` 与前置流程测试。不得把 CI 在线探测等同于真实文件传输或 iPad UI 验收。
-
 ## 10. 最近一次验证快照（2026-12-01）
 - 最近一次 CI 验证的代码提交：`9f64f24e358cad353b09de68499ab05f21818aca`。本文件之后可能有仅修改文档的 commit；每次开发前必须重新从 GitHub 读取 `main` ref，不要依赖这里的 SHA 作为当前分支 HEAD。
 - 最新代码验证 Actions：<https://github.com/SX103057/q7m4v9c2-n8x5p1r6/actions/runs/46582608689>，对应代码提交 `9f64f24e358cad353b09de68499ab05f21818aca`，结果 `success`。
