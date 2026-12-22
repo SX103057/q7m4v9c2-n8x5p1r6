@@ -3262,6 +3262,10 @@ enum ManifestParserSmokeTests {
             SteamCMDeadline.remainingTime(until: .infinity, now: 100) == nil,
             "non-finite PICS diagnostic deadline must be rejected"
         )
+        precondition(SteamCMDeadline.attemptDeadline(globalDeadline: 140, now: 100, maximumDuration: 15) == 115)
+        precondition(SteamCMDeadline.attemptDeadline(globalDeadline: 108, now: 100, maximumDuration: 15) == 108)
+        precondition(SteamCMDeadline.attemptDeadline(globalDeadline: 100, now: 100, maximumDuration: 15) == nil)
+        precondition(SteamCMDeadline.attemptDeadline(globalDeadline: 140, now: 100, maximumDuration: .infinity) == nil)
     }
 
     private static func testSteamQRCodeAuthenticationProtocol() throws {
@@ -5728,6 +5732,42 @@ enum ManifestParserSmokeTests {
             "cmp2-hkg1.steamserver.net:443",
             "cmp3-sgp1.steamserver.net:443"
         ], "Compare secure candidates in Steam's interleaved order without a fixed regional preference")
+
+        let depotCandidates = SteamCMAnonymousClient.workshopDepotConnectionCandidates(
+            preferred: "cmp9-syd1.steamserver.net:443",
+            directory: [
+                "cmp1-tyo3.steamserver.net:27020",
+                "cmp2-hkg1.steamserver.net:443",
+                "cmp3-sgp1.steamserver.net:27020",
+                "cmp4-iad1.steamserver.net:443"
+            ],
+            fallback: [
+                "cmp2-lhr1.steamserver.net:443",
+                "cmp2-tyo3.steamserver.net:443"
+            ],
+            maximumDirectory: 4,
+            maximumTotal: 7
+        )
+        precondition(depotCandidates == [
+            "cmp9-syd1.steamserver.net:443",
+            "cmp1-tyo3.steamserver.net:27020",
+            "cmp2-hkg1.steamserver.net:443",
+            "cmp2-lhr1.steamserver.net:443",
+            "cmp2-tyo3.steamserver.net:443",
+            "cmp3-sgp1.steamserver.net:27020",
+            "cmp4-iad1.steamserver.net:443"
+        ])
+        let fallbackOnlyCandidates = SteamCMAnonymousClient.workshopDepotConnectionCandidates(
+            preferred: nil,
+            directory: [],
+            fallback: ["cmp2-hkg1.steamserver.net:443", "cmp2-tyo3.steamserver.net:443"],
+            maximumDirectory: 5,
+            maximumTotal: 7
+        )
+        precondition(fallbackOnlyCandidates == [
+            "cmp2-hkg1.steamserver.net:443",
+            "cmp2-tyo3.steamserver.net:443"
+        ])
 
         let alternateFallback = SteamCMAnonymousClient.boundedResponsiveCandidates(
             secure: ["cmp1-tyo3.steamserver.net:443"],

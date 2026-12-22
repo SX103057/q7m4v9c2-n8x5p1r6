@@ -45,6 +45,11 @@ enum SteamCMDeadline {
         let remaining = deadline - now
         return remaining > 0 ? remaining : nil
     }
+    static func attemptDeadline(globalDeadline: TimeInterval, now: TimeInterval, maximumDuration: TimeInterval) -> TimeInterval? {
+        guard let remaining = remainingTime(until: globalDeadline, now: now),
+              maximumDuration.isFinite, maximumDuration > 0 else { return nil }
+        return now + min(remaining, maximumDuration)
+    }
 }
 
 private struct SteamCMServiceAttemptOutcome: Sendable {
@@ -577,27 +582,68 @@ struct SteamCMAnonymousClient: Sendable {
     /// a particular Workshop snapshot.
     func requestWorkshopDepotMetadata(appID: UInt32) async throws -> SteamAppInfoMetadata {
         try Task.checkCancellation()
-        let servers = try await loadCMServers()
-        guard !servers.isEmpty else {
-            throw SteamCMProtocolError.noCMServers
+        let requestDeadline = ProcessInfo.processInfo.systemUptime + 40
+        let directoryTimeout: TimeInterval = 3
+        let candidateTimeout = serviceRequestTimeout
+        let preferredEndpoint = await SteamCMWorkshopEndpointAffinity.shared.endpointIfFresh(maxAge: 180)
+        try Task.checkCancellation()
+
+        let servers: [String]
+        do {
+            guard let remaining = SteamCMDeadline.remainingTime(until: requestDeadline, now: ProcessInfo.processInfo.systemUptime) else {
+                throw SteamCMProtocolError.serviceResponseTimedOut
+            }
+            servers = try await loadCMServers(timeoutInterval: min(directoryTimeout, remaining))
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            if Task.isCancelled { throw CancellationError() }
+            guard SteamCMDeadline.remainingTime(until: requestDeadline, now: ProcessInfo.processInfo.systemUptime) != nil else {
+                throw SteamCMProtocolError.serviceResponseTimedOut
+            }
+            diagnosticLog("PICS AppInfo: CM directory unavailable; fallback endpoints will be tried: \(SteamDiagnosticLog.describe(error)).")
+            servers = []
         }
 
+        let candidates = Self.workshopDepotConnectionCandidates(
+            preferred: preferredEndpoint,
+            directory: servers,
+            fallback: Self.lastResortCMServers,
+            maximumDirectory: maximumCMServers,
+            maximumTotal: maximumCMServers + Self.lastResortCMServers.count + (preferredEndpoint == nil ? 0 : 1)
+        )
+        guard !candidates.isEmpty else { throw SteamCMProtocolError.noCMServers }
+        diagnosticLog("PICS AppInfo candidates: directoryEndpoints=\(servers.count), attempts=\(candidates.count), cachedMeasuredEndpoint=\(preferredEndpoint ?? "none"), totalDeadlineSeconds=40, perCandidateDeadlineSeconds=\(candidateTimeout), fallbackEndpoints=\(Self.lastResortCMServers.count).")
+
         var failures: [String] = []
-        let candidates = Self.serviceConnectionCandidates(from: servers, maximumPrimary: maximumCMServers)
         for (index, endpoint) in candidates.enumerated() {
             try Task.checkCancellation()
+            guard let candidateDeadline = SteamCMDeadline.attemptDeadline(
+                globalDeadline: requestDeadline,
+                now: ProcessInfo.processInfo.systemUptime,
+                maximumDuration: candidateTimeout
+            ) else {
+                diagnosticLog("PICS AppInfo total request deadline exhausted before candidate \(index + 1).")
+                throw SteamCMProtocolError.serviceResponseTimedOut
+            }
+            let attemptStartedAt = ProcessInfo.processInfo.systemUptime
             do {
                 let buffer = try await requestPICSAppInfoBuffer(
                     appID: appID,
                     endpoint: endpoint,
-                    candidateNumber: index + 1
+                    candidateNumber: index + 1,
+                    deadline: candidateDeadline
                 )
                 let metadata = try SteamAppInfoParser.metadata(from: buffer)
                 let depotID = metadata.workshopDepotID
                 let freeToDownload = metadata.freeToDownload.map { String($0) } ?? "missing"
-                diagnosticLog(
-                    "Steam public AppInfo metadata: appID=\(appID), workshopdepot=\(depotID.map { String($0) } ?? "missing"), workshopBranchManifestCount=\(metadata.workshopDepotManifests.count), common.FreeToDownload=\(freeToDownload)."
+                let elapsedMilliseconds = Int(((ProcessInfo.processInfo.systemUptime - attemptStartedAt) * 1_000).rounded())
+                await SteamCMWorkshopEndpointAffinity.shared.recordSuccess(
+                    endpoint,
+                    measuredAt: ProcessInfo.processInfo.systemUptime
                 )
+                diagnosticLog("Steam public AppInfo metadata: appID=\(appID), workshopdepot=\(depotID.map { String($0) } ?? "missing"), workshopBranchManifestCount=\(metadata.workshopDepotManifests.count), common.FreeToDownload=\(freeToDownload).")
+                diagnosticLog("PICS AppInfo successful endpoint=\(endpoint), elapsedMs=\(elapsedMilliseconds); endpoint cached for up to 180s.")
                 diagnosticLog(
                     depotID.map { "Steam public AppInfo resolved workshopdepot=\($0)." }
                         ?? "Steam public AppInfo contains no nonzero workshopdepot; use consumer_app_id fallback."
@@ -613,7 +659,7 @@ struct SteamCMAnonymousClient: Sendable {
                     throw error
                 default:
                     let detail = SteamDiagnosticLog.describe(error)
-                    failures.append("candidate \(index + 1): \(detail)")
+                    failures.append("candidate \(index + 1) (\(endpoint)): \(detail)")
                     diagnosticLog("PICS AppInfo candidate \(index + 1) failed: \(detail)")
                 }
             } catch let error as SteamAppInfoParserError {
@@ -621,25 +667,28 @@ struct SteamCMAnonymousClient: Sendable {
             } catch {
                 if Task.isCancelled { throw CancellationError() }
                 let detail = SteamDiagnosticLog.describe(error)
-                failures.append("candidate \(index + 1): \(detail)")
+                failures.append("candidate \(index + 1) (\(endpoint)): \(detail)")
                 diagnosticLog("PICS AppInfo candidate \(index + 1) failed: \(detail)")
             }
         }
-
-        if !failures.isEmpty {
-            throw SteamCMProtocolError.cmAttemptsFailed(failures)
-        }
+        if !failures.isEmpty { throw SteamCMProtocolError.cmAttemptsFailed(failures) }
         throw SteamCMProtocolError.noCMServers
     }
-
     private func requestPICSAppInfoBuffer(
         appID: UInt32,
         endpoint: String,
-        candidateNumber: Int
+        candidateNumber: Int,
+        deadline: TimeInterval
     ) async throws -> Data {
         try Task.checkCancellation()
         guard let webSocketURL = URL(string: "wss://\(endpoint)/cmsocket/") else {
             throw SteamCMProtocolError.noCMServers
+        }
+        guard let remaining = SteamCMDeadline.remainingTime(
+            until: deadline,
+            now: ProcessInfo.processInfo.systemUptime
+        ) else {
+            throw SteamCMProtocolError.serviceResponseTimedOut
         }
 
         diagnosticLog("PICS AppInfo candidate \(candidateNumber): opening WebSocket to \(endpoint).")
@@ -657,162 +706,187 @@ struct SteamCMAnonymousClient: Sendable {
         request.setValue("WorkshopDownloader-iOS/0.1", forHTTPHeaderField: "User-Agent")
         let socket = session.webSocketTask(with: request)
         socket.maximumMessageSize = SteamCMPacketCodec.maximumPacketBytes
-        defer {
+        let timeoutFlag = SteamCMTimeoutFlag()
+        let timeoutNanoseconds = UInt64((remaining * 1_000_000_000).rounded(.up))
+        let deadlineTask = Task {
+            do {
+                try await Task.sleep(nanoseconds: timeoutNanoseconds)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            timeoutFlag.markFired()
             socket.cancel(with: .goingAway, reason: nil)
             session.invalidateAndCancel()
         }
-
+        defer {
+            deadlineTask.cancel()
+            socket.cancel(with: .goingAway, reason: nil)
+            session.invalidateAndCancel()
+        }
         return try await withTaskCancellationHandler(operation: {
-            socket.resume()
-            try await connectionGate.wait(timeout: serviceRequestTimeout) {
-                socket.cancel(with: .goingAway, reason: nil)
-            }
-            try Task.checkCancellation()
-            diagnosticLog("PICS AppInfo candidate \(candidateNumber): WebSocket handshake opened.")
-            try await socket.send(.data(SteamCMMessageBuilder.clientHelloPacket()))
-            diagnosticLog("PICS AppInfo candidate \(candidateNumber): ClientHello sent.")
-            try await socket.send(.data(SteamCMMessageBuilder.anonymousLogonPacket()))
-            diagnosticLog("PICS AppInfo candidate \(candidateNumber): anonymous ClientLogon sent.")
-            let sessionContext = try await receiveAnonymousLogon(socket)
-            try Task.checkCancellation()
-            diagnosticLog("PICS AppInfo candidate \(candidateNumber): anonymous CM logon accepted.")
-
-            var nextJobID: UInt64 = 100
-            diagnosticLog("PICS AppInfo candidate \(candidateNumber): requesting public AppInfo for AppID \(appID).")
-            var bodies = try await sendPICSProductInfoRequest(
-                appID: appID,
-                accessToken: 0,
-                jobID: nextJobID,
-                socket: socket,
-                sessionContext: sessionContext
-            )
-            diagnosticLog("PICS AppInfo candidate \(candidateNumber): received initial AppInfo response fragments=\(bodies.count).")
-            var result = try SteamPICSPayloadParser.productInfo(
-                responseBodies: bodies,
-                requestedAppID: appID
-            )
-
-            if result.unknownAppID {
-                throw SteamCMProtocolError.picsAppInfoUnavailable(appID)
-            }
-
-            if result.missingToken {
-                diagnosticLog("PICS AppInfo candidate \(candidateNumber): AppInfo requires an access token; requesting one through CM.")
-                nextJobID += 1
-                let tokenBody = SteamCMMessageBuilder.picsAccessTokenRequestBody(appID: appID)
-                let tokenPacket = try SteamCMMessageBuilder.clientRequestPacket(
-                    messageID: SteamCMMessageBuilder.messageClientPICSAccessTokenRequest,
-                    jobID: nextJobID,
-                    steamID: sessionContext.steamID,
-                    sessionID: sessionContext.sessionID,
-                    body: tokenBody
-                )
-                try await socket.send(.data(tokenPacket))
-                let tokenResponse = try await receivePICSResponse(
-                    socket,
-                    requestName: "ClientPICSAccessTokenRequest",
-                    jobID: nextJobID,
-                    expectedResponseMessageID: SteamCMMessageBuilder.messageClientPICSAccessTokenResponse,
-                    sessionContext: sessionContext
-                )
-                diagnosticLog("PICS AppInfo candidate \(candidateNumber): access-token response received; credential value withheld.")
-                let tokenResult = try SteamPICSPayloadParser.accessToken(
-                    responseBody: tokenResponse,
-                    requestedAppID: appID
-                )
-                guard !tokenResult.denied, let accessToken = tokenResult.token else {
-                    throw SteamCMProtocolError.picsAccessDenied(appID)
+            do {
+                socket.resume()
+                try await connectionGate.wait(timeout: serviceRequestTimeout) {
+                    socket.cancel(with: .goingAway, reason: nil)
                 }
+                try Task.checkCancellation()
+                diagnosticLog("PICS AppInfo candidate \(candidateNumber): WebSocket handshake opened.")
+                try await socket.send(.data(SteamCMMessageBuilder.clientHelloPacket()))
+                diagnosticLog("PICS AppInfo candidate \(candidateNumber): ClientHello sent.")
+                try await socket.send(.data(SteamCMMessageBuilder.anonymousLogonPacket()))
+                diagnosticLog("PICS AppInfo candidate \(candidateNumber): anonymous ClientLogon sent.")
+                let sessionContext = try await receiveAnonymousLogon(socket)
+                try Task.checkCancellation()
+                diagnosticLog("PICS AppInfo candidate \(candidateNumber): anonymous CM logon accepted.")
 
-                nextJobID += 1
-                diagnosticLog("PICS AppInfo candidate \(candidateNumber): retrying AppInfo with granted access token (value withheld).")
-                bodies = try await sendPICSProductInfoRequest(
+                var nextJobID: UInt64 = 100
+                diagnosticLog("PICS AppInfo candidate \(candidateNumber): requesting public AppInfo for AppID \(appID).")
+                var bodies = try await sendPICSProductInfoRequest(
                     appID: appID,
-                    accessToken: accessToken,
+                    accessToken: 0,
                     jobID: nextJobID,
                     socket: socket,
                     sessionContext: sessionContext
                 )
-                diagnosticLog("PICS AppInfo candidate \(candidateNumber): received token-authorized AppInfo fragments=\(bodies.count).")
-                result = try SteamPICSPayloadParser.productInfo(
+                diagnosticLog("PICS AppInfo candidate \(candidateNumber): received initial AppInfo response fragments=\(bodies.count).")
+                var result = try SteamPICSPayloadParser.productInfo(
                     responseBodies: bodies,
                     requestedAppID: appID
                 )
-                guard !result.missingToken, !result.unknownAppID else {
-                    throw SteamCMProtocolError.picsAccessDenied(appID)
-                }
-            }
 
-            guard let buffer = result.appInfoBuffer, !buffer.isEmpty else {
-                throw SteamCMProtocolError.picsAppInfoUnavailable(appID)
-            }
-            // This package lookup is diagnostic only; it must not block public AppInfo.
-            if appID == 646570 || appID == 2868840 {
-                let anonymousPackageID: UInt32 = 17906
-                do {
+                if result.unknownAppID {
+                    throw SteamCMProtocolError.picsAppInfoUnavailable(appID)
+                }
+
+                if result.missingToken {
+                    diagnosticLog("PICS AppInfo candidate \(candidateNumber): AppInfo requires an access token; requesting one through CM.")
                     nextJobID += 1
-                    diagnosticLog("PICS candidate \(candidateNumber): requesting anonymous package metadata packageID=\(anonymousPackageID).")
-                    // This is best-effort diagnostics only. It must have one
-                    // bounded total budget and must never delay valid AppInfo.
-                    let packageInfoDeadline = ProcessInfo.processInfo.systemUptime + 5
-                    let packageBodies = try await sendPICSPackageInfoRequest(
-                        packageID: anonymousPackageID,
+                    let tokenBody = SteamCMMessageBuilder.picsAccessTokenRequestBody(appID: appID)
+                    let tokenPacket = try SteamCMMessageBuilder.clientRequestPacket(
+                        messageID: SteamCMMessageBuilder.messageClientPICSAccessTokenRequest,
+                        jobID: nextJobID,
+                        steamID: sessionContext.steamID,
+                        sessionID: sessionContext.sessionID,
+                        body: tokenBody
+                    )
+                    try await socket.send(.data(tokenPacket))
+                    let tokenResponse = try await receivePICSResponse(
+                        socket,
+                        requestName: "ClientPICSAccessTokenRequest",
+                        jobID: nextJobID,
+                        expectedResponseMessageID: SteamCMMessageBuilder.messageClientPICSAccessTokenResponse,
+                        sessionContext: sessionContext
+                    )
+                    diagnosticLog("PICS AppInfo candidate \(candidateNumber): access-token response received; credential value withheld.")
+                    let tokenResult = try SteamPICSPayloadParser.accessToken(
+                        responseBody: tokenResponse,
+                        requestedAppID: appID
+                    )
+                    guard !tokenResult.denied, let accessToken = tokenResult.token else {
+                        throw SteamCMProtocolError.picsAccessDenied(appID)
+                    }
+
+                    nextJobID += 1
+                    diagnosticLog("PICS AppInfo candidate \(candidateNumber): retrying AppInfo with granted access token (value withheld).")
+                    bodies = try await sendPICSProductInfoRequest(
+                        appID: appID,
+                        accessToken: accessToken,
                         jobID: nextJobID,
                         socket: socket,
-                        sessionContext: sessionContext,
-                        deadline: packageInfoDeadline
+                        sessionContext: sessionContext
                     )
-                    let packageResult = try SteamPICSPayloadParser.packageInfo(
-                        responseBodies: packageBodies,
-                        requestedPackageID: anonymousPackageID
+                    diagnosticLog("PICS AppInfo candidate \(candidateNumber): received token-authorized AppInfo fragments=\(bodies.count).")
+                    result = try SteamPICSPayloadParser.productInfo(
+                        responseBodies: bodies,
+                        requestedAppID: appID
                     )
-                    let packageBufferBytes = packageResult.packageInfoBuffer?.count ?? 0
-                    diagnosticLog(
-                        "Anonymous package response parsed: packageID=\(anonymousPackageID), fragments=\(packageBodies.count), bufferPresent=\(packageResult.packageInfoBuffer != nil), bufferBytes=\(packageBufferBytes), missingToken=\(packageResult.missingToken), unknownPackageID=\(packageResult.unknownPackageID)."
-                    )
-                    if let packageBuffer = packageResult.packageInfoBuffer,
-                       !packageResult.missingToken,
-                       !packageResult.unknownPackageID {
-                        let prefixHex = packageBuffer.prefix(32)
-                            .map { String(format: "%02X", $0) }
-                            .joined(separator: " ")
-                        let formatHint = packageBuffer.starts(with: Data([0x56, 0x42, 0x4B, 0x56]))
-                            ? "VBKV"
-                            : "non-VBKV"
-                        diagnosticLog(
-                            "Anonymous package payload diagnostic: packageID=\(anonymousPackageID), bytes=\(packageBuffer.count), formatHint=\(formatHint), prefixHex=\(prefixHex)."
-                        )
-                        let membership = try SteamAppInfoParser.anonymousPackageAccess(
-                            fromPICSBuffer: packageBuffer,
+                    guard !result.missingToken, !result.unknownAppID else {
+                        throw SteamCMProtocolError.picsAccessDenied(appID)
+                    }
+                }
+
+                guard let buffer = result.appInfoBuffer, !buffer.isEmpty else {
+                    throw SteamCMProtocolError.picsAppInfoUnavailable(appID)
+                }
+                // Stop the AppInfo watchdog before optional diagnostics; PackageInfo retains its own five-second deadline.
+                deadlineTask.cancel()
+                guard !timeoutFlag.didFire {
+                    throw SteamCMProtocolError.serviceResponseTimedOut
+                }
+                // This package lookup is diagnostic only; it must not block public AppInfo.
+                if appID == 646570 || appID == 2868840 {
+                    let anonymousPackageID: UInt32 = 17906
+                    do {
+                        nextJobID += 1
+                        diagnosticLog("PICS candidate \(candidateNumber): requesting anonymous package metadata packageID=\(anonymousPackageID).")
+                        // This is best-effort diagnostics only. It must have one
+                        // bounded total budget and must never delay valid AppInfo.
+                        let packageInfoDeadline = ProcessInfo.processInfo.systemUptime + 5
+                        let packageBodies = try await sendPICSPackageInfoRequest(
                             packageID: anonymousPackageID,
-                            appID: appID,
-                            depotID: appID
+                            jobID: nextJobID,
+                            socket: socket,
+                            sessionContext: sessionContext,
+                            deadline: packageInfoDeadline
                         )
-                        diagnosticLog(
-                            "Anonymous package metadata: packageID=\(anonymousPackageID), appID=\(appID), containsAppID=\(membership.containsAppID), containsDepotID=\(membership.containsDepotID), appIDCount=\(membership.appIDCount), depotIDCount=\(membership.depotIDCount)."
+                        let packageResult = try SteamPICSPayloadParser.packageInfo(
+                            responseBodies: packageBodies,
+                            requestedPackageID: anonymousPackageID
                         )
-                    } else {
+                        let packageBufferBytes = packageResult.packageInfoBuffer?.count ?? 0
                         diagnosticLog(
-                            "Anonymous package metadata unavailable: packageID=\(anonymousPackageID), missingToken=\(packageResult.missingToken), unknownPackageID=\(packageResult.unknownPackageID), bufferPresent=\(packageResult.packageInfoBuffer != nil)."
+                            "Anonymous package response parsed: packageID=\(anonymousPackageID), fragments=\(packageBodies.count), bufferPresent=\(packageResult.packageInfoBuffer != nil), bufferBytes=\(packageBufferBytes), missingToken=\(packageResult.missingToken), unknownPackageID=\(packageResult.unknownPackageID)."
+                        )
+                        if let packageBuffer = packageResult.packageInfoBuffer,
+                           !packageResult.missingToken,
+                           !packageResult.unknownPackageID {
+                            let prefixHex = packageBuffer.prefix(32)
+                                .map { String(format: "%02X", $0) }
+                                .joined(separator: " ")
+                            let formatHint = packageBuffer.starts(with: Data([0x56, 0x42, 0x4B, 0x56]))
+                                ? "VBKV"
+                                : "non-VBKV"
+                            diagnosticLog(
+                                "Anonymous package payload diagnostic: packageID=\(anonymousPackageID), bytes=\(packageBuffer.count), formatHint=\(formatHint), prefixHex=\(prefixHex)."
+                            )
+                            let membership = try SteamAppInfoParser.anonymousPackageAccess(
+                                fromPICSBuffer: packageBuffer,
+                                packageID: anonymousPackageID,
+                                appID: appID,
+                                depotID: appID
+                            )
+                            diagnosticLog(
+                                "Anonymous package metadata: packageID=\(anonymousPackageID), appID=\(appID), containsAppID=\(membership.containsAppID), containsDepotID=\(membership.containsDepotID), appIDCount=\(membership.appIDCount), depotIDCount=\(membership.depotIDCount)."
+                            )
+                        } else {
+                            diagnosticLog(
+                                "Anonymous package metadata unavailable: packageID=\(anonymousPackageID), missingToken=\(packageResult.missingToken), unknownPackageID=\(packageResult.unknownPackageID), bufferPresent=\(packageResult.packageInfoBuffer != nil)."
+                            )
+                        }
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        if Task.isCancelled { throw CancellationError() }
+                        diagnosticLog(
+                            "Anonymous package metadata diagnostic unavailable: packageID=\(anonymousPackageID), appID=\(appID), error=\(SteamDiagnosticLog.describe(error))."
                         )
                     }
-                } catch is CancellationError {
-                    throw CancellationError()
-                } catch {
-                    if Task.isCancelled { throw CancellationError() }
-                    diagnosticLog(
-                        "Anonymous package metadata diagnostic unavailable: packageID=\(anonymousPackageID), appID=\(appID), error=\(SteamDiagnosticLog.describe(error))."
-                    )
                 }
+                try Task.checkCancellation()
+                return buffer
+            } catch {
+                if Task.isCancelled { throw CancellationError() }
+                if timeoutFlag.didFire {
+                    throw SteamCMProtocolError.serviceResponseTimedOut
+                }
+                throw error
             }
-            try Task.checkCancellation()
-            return buffer
         }, onCancel: {
+            deadlineTask.cancel()
             socket.cancel(with: .goingAway, reason: nil)
             session.invalidateAndCancel()
         })
-    }
-
     private func sendPICSPackageInfoRequest(
         packageID: UInt32,
         jobID: UInt64,
@@ -1436,6 +1510,24 @@ struct SteamCMAnonymousClient: Sendable {
             if result.count >= limit { break }
         }
         return result
+    }
+
+    static func workshopDepotConnectionCandidates(
+        preferred: String?,
+        directory: [String],
+        fallback: [String],
+        maximumDirectory: Int,
+        maximumTotal: Int
+    ) -> [String] {
+        let directoryCandidates = serviceConnectionCandidates(from: directory, maximumPrimary: maximumDirectory)
+        let firstDirectory = Array(directoryCandidates.prefix(min(2, directoryCandidates.count)))
+        let remainingDirectory = Array(directoryCandidates.dropFirst(firstDirectory.count))
+        let fallbackCandidates = serviceConnectionCandidates(from: fallback, maximumPrimary: fallback.count)
+        return prioritizeSuccessfulEndpoint(
+            preferred,
+            among: firstDirectory + fallbackCandidates + remainingDirectory,
+            maximum: maximumTotal
+        )
     }
 
     static func prioritizeSuccessfulEndpoint(
