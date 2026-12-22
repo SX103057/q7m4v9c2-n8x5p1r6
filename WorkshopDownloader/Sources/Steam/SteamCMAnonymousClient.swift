@@ -37,6 +37,16 @@ private actor SteamCMWorkshopEndpointAffinity {
     }
 }
 
+enum SteamCMDeadline {
+    /// Returns the time left against one monotonic deadline.
+    /// Non-finite or expired deadlines are treated as exhausted.
+    static func remainingTime(until deadline: TimeInterval, now: TimeInterval) -> TimeInterval? {
+        guard deadline.isFinite, now.isFinite else { return nil }
+        let remaining = deadline - now
+        return remaining > 0 ? remaining : nil
+    }
+}
+
 private struct SteamCMServiceAttemptOutcome: Sendable {
     let endpoint: String
     let response: Data?
@@ -742,11 +752,15 @@ struct SteamCMAnonymousClient: Sendable {
                 do {
                     nextJobID += 1
                     diagnosticLog("PICS candidate \(candidateNumber): requesting anonymous package metadata packageID=\(anonymousPackageID).")
+                    // This is best-effort diagnostics only. It must have one
+                    // bounded total budget and must never delay valid AppInfo.
+                    let packageInfoDeadline = ProcessInfo.processInfo.systemUptime + 5
                     let packageBodies = try await sendPICSPackageInfoRequest(
                         packageID: anonymousPackageID,
                         jobID: nextJobID,
                         socket: socket,
-                        sessionContext: sessionContext
+                        sessionContext: sessionContext,
+                        deadline: packageInfoDeadline
                     )
                     let packageResult = try SteamPICSPayloadParser.packageInfo(
                         responseBodies: packageBodies,
@@ -803,8 +817,16 @@ struct SteamCMAnonymousClient: Sendable {
         packageID: UInt32,
         jobID: UInt64,
         socket: URLSessionWebSocketTask,
-        sessionContext: SteamCMSessionContext
+        sessionContext: SteamCMSessionContext,
+        deadline: TimeInterval
     ) async throws -> [Data] {
+        try Task.checkCancellation()
+        guard SteamCMDeadline.remainingTime(
+            until: deadline,
+            now: ProcessInfo.processInfo.systemUptime
+        ) != nil else {
+            throw SteamCMProtocolError.serviceResponseTimedOut
+        }
         let body = SteamCMMessageBuilder.picsPackageInfoRequestBody(packageID: packageID)
         let packet = try SteamCMMessageBuilder.clientRequestPacket(
             messageID: SteamCMMessageBuilder.messageClientPICSProductInfoRequest,
@@ -814,21 +836,34 @@ struct SteamCMAnonymousClient: Sendable {
             body: body
         )
         try await socket.send(.data(packet))
-        return try await receivePICSPackageInfoResponses(socket, jobID: jobID, sessionContext: sessionContext)
+        return try await receivePICSPackageInfoResponses(
+            socket,
+            jobID: jobID,
+            sessionContext: sessionContext,
+            deadline: deadline
+        )
     }
 
     private func receivePICSPackageInfoResponses(
         _ socket: URLSessionWebSocketTask,
         jobID: UInt64,
-        sessionContext: SteamCMSessionContext
+        sessionContext: SteamCMSessionContext,
+        deadline: TimeInterval
     ) async throws -> [Data] {
         var bodies: [Data] = []
         var totalBytes = 0
         var complete = false
         for _ in 0..<32 {
+            try Task.checkCancellation()
+            guard let remaining = SteamCMDeadline.remainingTime(
+                until: deadline,
+                now: ProcessInfo.processInfo.systemUptime
+            ) else {
+                throw SteamCMProtocolError.serviceResponseTimedOut
+            }
             let packets: [SteamCMPacket]
             do {
-                packets = try await receivePackets(socket)
+                packets = try await receivePackets(socket, timeoutInterval: remaining)
             } catch SteamCMProtocolError.requestTimedOut {
                 throw SteamCMProtocolError.serviceResponseTimedOut
             }
@@ -1880,7 +1915,8 @@ struct SteamCMAnonymousClient: Sendable {
         timeoutInterval: TimeInterval = 15
     ) async throws -> URLSessionWebSocketTask.Message {
         let timeoutFlag = SteamCMTimeoutFlag()
-        let boundedTimeout = min(max(timeoutInterval, 1), serviceRequestTimeout)
+        // Preserve sub-second remaining budgets instead of rounding them up to one second.
+        let boundedTimeout = min(max(timeoutInterval, 0.05), serviceRequestTimeout)
         let timeoutNanoseconds = UInt64(boundedTimeout * 1_000_000_000)
         let timeoutTask = Task {
             do {
