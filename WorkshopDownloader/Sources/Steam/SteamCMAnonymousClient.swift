@@ -45,6 +45,15 @@ enum SteamCMDeadline {
         let remaining = deadline - now
         return remaining > 0 ? remaining : nil
     }
+    /// Returns the portion of a total budget left for the core request after reserving
+    /// time for a best-effort diagnostic that must not extend the overall deadline.
+    static func coreBudget(totalBudget: TimeInterval, reservedBudget: TimeInterval) -> TimeInterval? {
+        guard totalBudget.isFinite, totalBudget > 0,
+              reservedBudget.isFinite, reservedBudget >= 0,
+              reservedBudget < totalBudget else { return nil }
+        return totalBudget - reservedBudget
+    }
+
     static func attemptDeadline(globalDeadline: TimeInterval, now: TimeInterval, maximumDuration: TimeInterval) -> TimeInterval? {
         guard let remaining = remainingTime(until: globalDeadline, now: now),
               maximumDuration.isFinite, maximumDuration > 0 else { return nil }
@@ -94,6 +103,8 @@ struct SteamCMCDNAuthToken {
 struct SteamCMAnonymousClient: Sendable {
     private let maximumCMServers = 5
     private let serviceRequestTimeout = 15.0
+    private static let picsTotalRequestBudget: TimeInterval = 40
+    private static let picsPackageInfoDiagnosticBudget: TimeInterval = 5
     private static let lastResortCMServers = [
         "cmp2-hkg1.steamserver.net:443",
         "cmp2-tyo3.steamserver.net:443"
@@ -582,7 +593,17 @@ struct SteamCMAnonymousClient: Sendable {
     /// a particular Workshop snapshot.
     func requestWorkshopDepotMetadata(appID: UInt32) async throws -> SteamAppInfoMetadata {
         try Task.checkCancellation()
-        let requestDeadline = ProcessInfo.processInfo.systemUptime + 40
+        let requestStartedAt = ProcessInfo.processInfo.systemUptime
+        let optionalPackageInfoBudget: TimeInterval =
+            (appID == 646570 || appID == 2868840) ? Self.picsPackageInfoDiagnosticBudget : 0
+        guard let appInfoBudget = SteamCMDeadline.coreBudget(
+            totalBudget: Self.picsTotalRequestBudget,
+            reservedBudget: optionalPackageInfoBudget
+        ) else {
+            throw SteamCMProtocolError.serviceResponseTimedOut
+        }
+        let overallDeadline = requestStartedAt + Self.picsTotalRequestBudget
+        let appInfoDeadline = requestStartedAt + appInfoBudget
         let directoryTimeout: TimeInterval = 3
         let candidateTimeout = serviceRequestTimeout
         let preferredEndpoint = await SteamCMWorkshopEndpointAffinity.shared.endpointIfFresh(maxAge: 180)
@@ -590,7 +611,7 @@ struct SteamCMAnonymousClient: Sendable {
 
         let servers: [String]
         do {
-            guard let remaining = SteamCMDeadline.remainingTime(until: requestDeadline, now: ProcessInfo.processInfo.systemUptime) else {
+            guard let remaining = SteamCMDeadline.remainingTime(until: appInfoDeadline, now: ProcessInfo.processInfo.systemUptime) else {
                 throw SteamCMProtocolError.serviceResponseTimedOut
             }
             let directoryBudget = min(directoryTimeout, remaining)
@@ -604,7 +625,7 @@ struct SteamCMAnonymousClient: Sendable {
             throw CancellationError()
         } catch {
             if Task.isCancelled { throw CancellationError() }
-            guard SteamCMDeadline.remainingTime(until: requestDeadline, now: ProcessInfo.processInfo.systemUptime) != nil else {
+            guard SteamCMDeadline.remainingTime(until: appInfoDeadline, now: ProcessInfo.processInfo.systemUptime) != nil else {
                 throw SteamCMProtocolError.serviceResponseTimedOut
             }
             diagnosticLog("PICS AppInfo: CM directory unavailable; fallback endpoints will be tried: \(SteamDiagnosticLog.describe(error)).")
@@ -619,17 +640,17 @@ struct SteamCMAnonymousClient: Sendable {
             maximumTotal: maximumCMServers + Self.lastResortCMServers.count + (preferredEndpoint == nil ? 0 : 1)
         )
         guard !candidates.isEmpty else { throw SteamCMProtocolError.noCMServers }
-        diagnosticLog("PICS AppInfo candidates: directoryEndpoints=\(servers.count), attempts=\(candidates.count), cachedMeasuredEndpoint=\(preferredEndpoint ?? "none"), totalDeadlineSeconds=40, perCandidateDeadlineSeconds=\(candidateTimeout), fallbackEndpoints=\(Self.lastResortCMServers.count).")
+        diagnosticLog("PICS AppInfo candidates: directoryEndpoints=\(servers.count), attempts=\(candidates.count), cachedMeasuredEndpoint=\(preferredEndpoint ?? "none"), totalDeadlineSeconds=\(Self.picsTotalRequestBudget), appInfoDeadlineSeconds=\(appInfoBudget), optionalPackageInfoBudgetSeconds=\(optionalPackageInfoBudget), perCandidateDeadlineSeconds=\(candidateTimeout), fallbackEndpoints=\(Self.lastResortCMServers.count).")
 
         var failures: [String] = []
         for (index, endpoint) in candidates.enumerated() {
             try Task.checkCancellation()
             guard let candidateDeadline = SteamCMDeadline.attemptDeadline(
-                globalDeadline: requestDeadline,
+                globalDeadline: appInfoDeadline,
                 now: ProcessInfo.processInfo.systemUptime,
                 maximumDuration: candidateTimeout
             ) else {
-                diagnosticLog("PICS AppInfo total request deadline exhausted before candidate \(index + 1).")
+                diagnosticLog("PICS AppInfo deadline exhausted before candidate \(index + 1).")
                 throw SteamCMProtocolError.serviceResponseTimedOut
             }
             let attemptStartedAt = ProcessInfo.processInfo.systemUptime
@@ -638,7 +659,8 @@ struct SteamCMAnonymousClient: Sendable {
                     appID: appID,
                     endpoint: endpoint,
                     candidateNumber: index + 1,
-                    deadline: candidateDeadline
+                    deadline: candidateDeadline,
+                    optionalDiagnosticDeadline: overallDeadline
                 )
                 let metadata = try SteamAppInfoParser.metadata(from: buffer)
                 let depotID = metadata.workshopDepotID
@@ -694,7 +716,8 @@ struct SteamCMAnonymousClient: Sendable {
         appID: UInt32,
         endpoint: String,
         candidateNumber: Int,
-        deadline: TimeInterval
+        deadline: TimeInterval,
+        optionalDiagnosticDeadline: TimeInterval
     ) async throws -> Data {
         try Task.checkCancellation()
         guard let webSocketURL = URL(string: "wss://\(endpoint)/cmsocket/") else {
@@ -825,7 +848,7 @@ struct SteamCMAnonymousClient: Sendable {
                 guard let buffer = result.appInfoBuffer, !buffer.isEmpty else {
                     throw SteamCMProtocolError.picsAppInfoUnavailable(appID)
                 }
-                // Stop the AppInfo watchdog before optional diagnostics; PackageInfo retains its own five-second deadline.
+                // Stop the AppInfo watchdog before optional diagnostics; PackageInfo remains bounded by the same overall deadline.
                 deadlineTask.cancel()
                 guard !timeoutFlag.didFire else {
                     throw SteamCMProtocolError.serviceResponseTimedOut
@@ -838,7 +861,15 @@ struct SteamCMAnonymousClient: Sendable {
                         diagnosticLog("PICS candidate \(candidateNumber): requesting anonymous package metadata packageID=\(anonymousPackageID).")
                         // This is best-effort diagnostics only. It must have one
                         // bounded total budget and must never delay valid AppInfo.
-                        let packageInfoDeadline = ProcessInfo.processInfo.systemUptime + 5
+                        guard let packageInfoDeadline = SteamCMDeadline.attemptDeadline(
+                            globalDeadline: optionalDiagnosticDeadline,
+                            now: ProcessInfo.processInfo.systemUptime,
+                            maximumDuration: Self.picsPackageInfoDiagnosticBudget
+                        ) else {
+                            diagnosticLog("Anonymous package metadata diagnostic skipped: overall PICS deadline exhausted.")
+                            try Task.checkCancellation()
+                            return buffer
+                        }
                         let packageBodies = try await sendPICSPackageInfoRequest(
                             packageID: anonymousPackageID,
                             jobID: nextJobID,

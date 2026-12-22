@@ -3242,7 +3242,7 @@ enum ManifestParserSmokeTests {
     private static func testSteamCMDeadlineRemainingTime() throws {
         let deadline: TimeInterval = 105
         let initial = SteamCMDeadline.remainingTime(until: deadline, now: 100)
-        precondition(initial == 5, "initial PICS diagnostic budget was not five seconds")
+        precondition(initial == 5, "initial PICS deadline should have five seconds remaining")
 
         // Heartbeats/noise must consume the same deadline instead of resetting it.
         let afterFirstHeartbeat = SteamCMDeadline.remainingTime(until: deadline, now: 102)
@@ -3262,6 +3262,11 @@ enum ManifestParserSmokeTests {
             SteamCMDeadline.remainingTime(until: .infinity, now: 100) == nil,
             "non-finite PICS diagnostic deadline must be rejected"
         )
+        precondition(SteamCMDeadline.coreBudget(totalBudget: 40, reservedBudget: 5) == 35)
+        precondition(SteamCMDeadline.coreBudget(totalBudget: 40, reservedBudget: 0) == 40)
+        precondition(SteamCMDeadline.coreBudget(totalBudget: 40, reservedBudget: 40) == nil)
+        precondition(SteamCMDeadline.coreBudget(totalBudget: 40, reservedBudget: .infinity) == nil)
+        precondition(SteamCMDeadline.coreBudget(totalBudget: .infinity, reservedBudget: 5) == nil)
         precondition(SteamCMDeadline.attemptDeadline(globalDeadline: 140, now: 100, maximumDuration: 15) == 115)
         precondition(SteamCMDeadline.attemptDeadline(globalDeadline: 140, now: 100, maximumDuration: 3) == 103)
         precondition(SteamCMDeadline.attemptDeadline(globalDeadline: 102, now: 100, maximumDuration: 3) == 102)
