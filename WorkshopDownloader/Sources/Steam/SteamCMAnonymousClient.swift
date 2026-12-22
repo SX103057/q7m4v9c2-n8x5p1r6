@@ -658,6 +658,11 @@ struct SteamCMAnonymousClient: Sendable {
                      .picsAccessDenied, .picsAppInfoUnavailable:
                     throw error
                 default:
+                    if let preferredEndpoint,
+                       endpoint.caseInsensitiveCompare(preferredEndpoint) == .orderedSame {
+                        await SteamCMWorkshopEndpointAffinity.shared.clearIfMatches(endpoint)
+                        diagnosticLog("PICS AppInfo: cleared stale measured endpoint affinity after a transport failure.")
+                    }
                     let detail = SteamDiagnosticLog.describe(error)
                     failures.append("candidate \(index + 1) (\(endpoint)): \(detail)")
                     diagnosticLog("PICS AppInfo candidate \(index + 1) failed: \(detail)")
@@ -666,6 +671,11 @@ struct SteamCMAnonymousClient: Sendable {
                 throw error
             } catch {
                 if Task.isCancelled { throw CancellationError() }
+                if let preferredEndpoint,
+                   endpoint.caseInsensitiveCompare(preferredEndpoint) == .orderedSame {
+                    await SteamCMWorkshopEndpointAffinity.shared.clearIfMatches(endpoint)
+                    diagnosticLog("PICS AppInfo: cleared stale measured endpoint affinity after an unexpected transport failure.")
+                }
                 let detail = SteamDiagnosticLog.describe(error)
                 failures.append("candidate \(index + 1) (\(endpoint)): \(detail)")
                 diagnosticLog("PICS AppInfo candidate \(index + 1) failed: \(detail)")
