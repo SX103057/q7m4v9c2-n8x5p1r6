@@ -125,6 +125,7 @@ enum ManifestParserSmokeTests {
         try runSmokeTest("testManifestDirectoryEntries") { try testManifestDirectoryEntries() }
         try runSmokeTest("testDepotDownloadProgressValues") { try testDepotDownloadProgressValues() }
         try runSmokeTest("testDownloadHistoryStore") { try testDownloadHistoryStore() }
+        try runSmokeTest("testDownloadHistoryDeletionRecovery") { try testDownloadHistoryDeletionRecovery() }
         try runSmokeTest("testDownloadPrerequisiteResolver") { try testDownloadPrerequisiteResolver() }
         try await runAsyncSmokeTest("testWorkshopPrerequisiteGraphExpansion") { try await testWorkshopPrerequisiteGraphExpansion() }
         try await runAsyncSmokeTest("testWorkshopPrerequisiteGraphGlobalDeadline") { try await testWorkshopPrerequisiteGraphGlobalDeadline() }
@@ -197,7 +198,7 @@ enum ManifestParserSmokeTests {
         try runSmokeTest("testManifestZIPRejectsCorruptCRC") { try testManifestZIPRejectsCorruptCRC() }
         try runSmokeTest("testManifestZIPRejectsMultipleEntries") { try testManifestZIPRejectsMultipleEntries() }
 
-        print("Steam depot parsing, AppInfo/PICS fixtures, chunk decoding, disk-backed cancellable writers, download progress, persistent multi-source history, persistent FIFO task selection and removal, localized Workshop descriptions, CDN/CM protocol, Steam browse relevance/sort, recursive Workshop prerequisites with total-deadline bounds, Supply Station catalog, UGC CDN token refresh, end-to-end file assembly and content-version refresh protection, in-flight cancellation, diagnostic redaction, contextual Steam transport errors and ZIP: 85 smoke tests passed")
+        print("Steam depot parsing, AppInfo/PICS fixtures, chunk decoding, disk-backed cancellable writers, download progress, persistent multi-source history, persistent FIFO task selection and removal, localized Workshop descriptions, CDN/CM protocol, Steam browse relevance/sort, recursive Workshop prerequisites with total-deadline bounds, Supply Station catalog, UGC CDN token refresh, end-to-end file assembly and content-version refresh protection, in-flight cancellation, diagnostic redaction, contextual Steam transport errors and ZIP: 87 smoke tests passed")
 
         if CommandLine.arguments.contains("--live-directory-probe") {
             try await runLiveDirectoryProbe()
@@ -1014,6 +1015,110 @@ enum ManifestParserSmokeTests {
         }
     }
 
+
+    private static func testDownloadHistoryDeletionRecovery() throws {
+        let fileManager = FileManager.default
+        let root = fileManager.temporaryDirectory
+            .appendingPathComponent("WorkshopDownloader-History-DeletionRecovery-\\(UUID().uuidString)", isDirectory: true)
+        let documents = root.appendingPathComponent("Documents", isDirectory: true)
+        let support = root.appendingPathComponent("ApplicationSupport", isDirectory: true)
+        defer { try? fileManager.removeItem(at: root) }
+
+        let itemDirectory = documents
+            .appendingPathComponent("Downloads/DeletionRecovery/Mod", isDirectory: true)
+        try fileManager.createDirectory(at: itemDirectory, withIntermediateDirectories: true)
+        let payload = itemDirectory.appendingPathComponent("mod.zip")
+        try Data("transactional-payload".utf8).write(to: payload)
+
+        let store = DownloadHistoryStore(fileManager: fileManager, directoryURL: support)
+        let entry = try store.record(
+            source: .supplyStation,
+            sourceItemID: "deletion-recovery-case",
+            title: "Deletion recovery fixture",
+            method: .other,
+            fileURLs: [payload],
+            documentsDirectory: documents
+        )[0]
+
+        let journalURL = support.appendingPathComponent(
+            "download-history-pending-deletion.json"
+        )
+        let historyURL = support.appendingPathComponent("download-history.json")
+
+        // Failure to persist the write-ahead journal must leave both files and history untouched.
+        let journalWriteFailureStore = DownloadHistoryStore(
+            fileManager: fileManager,
+            directoryURL: support,
+            atomicWrite: { data, url in
+                if url.lastPathComponent == "download-history-pending-deletion.json" {
+                    throw NSError(domain: "HistoryWriteFault", code: 1)
+                }
+                try data.write(to: url, options: .atomic)
+            }
+        )
+        do {
+            _ = try journalWriteFailureStore.remove(
+                id: entry.id,
+                documentsDirectory: documents
+            )
+            preconditionFailure("history deletion continued without a durable journal")
+        } catch DownloadHistoryStoreError.storageUnavailable {
+            // Expected: no file deletion may begin before the journal is durable.
+        }
+        precondition(fileManager.fileExists(atPath: payload.path),
+                     "journal-write failure deleted a tracked download")
+        precondition(!fileManager.fileExists(atPath: journalURL.path),
+                     "failed journal write left a partial journal")
+        let historyBeforeRetry = try String(contentsOf: historyURL, encoding: .utf8)
+        precondition(historyBeforeRetry.contains(entry.id.uuidString),
+                     "journal-write failure removed the history entry")
+
+        // If the history index write fails after file deletion, the durable journal must
+        // survive and let the next store instance finish the operation idempotently.
+        let historyWriteFailureStore = DownloadHistoryStore(
+            fileManager: fileManager,
+            directoryURL: support,
+            atomicWrite: { data, url in
+                if url.lastPathComponent == "download-history.json" {
+                    throw NSError(domain: "HistoryWriteFault", code: 2)
+                }
+                try data.write(to: url, options: .atomic)
+            }
+        )
+        do {
+            _ = try historyWriteFailureStore.remove(
+                id: entry.id,
+                documentsDirectory: documents
+            )
+            preconditionFailure("history deletion ignored a failed index write")
+        } catch DownloadHistoryStoreError.storageUnavailable {
+            // Expected: the file has been removed, but history and journal remain recoverable.
+        }
+        precondition(!fileManager.fileExists(atPath: payload.path),
+                     "history-index fault did not reach the file-deletion phase")
+        precondition(fileManager.fileExists(atPath: journalURL.path),
+                     "history-index failure discarded the pending-deletion journal")
+        let historyAfterIndexFailure = try String(contentsOf: historyURL, encoding: .utf8)
+        precondition(historyAfterIndexFailure.contains(entry.id.uuidString),
+                     "history-index failure unexpectedly removed the old history record")
+
+        let recovered = try DownloadHistoryStore(
+            fileManager: fileManager,
+            directoryURL: support
+        ).load(documentsDirectory: documents)
+        precondition(recovered.isEmpty,
+                     "next load did not finish the journaled history deletion")
+        precondition(!fileManager.fileExists(atPath: journalURL.path),
+                     "successful recovery did not clear the deletion journal")
+        precondition(!fileManager.fileExists(atPath: payload.path),
+                     "recovery recreated or retained a deleted payload")
+        let secondLoad = try DownloadHistoryStore(
+            fileManager: fileManager,
+            directoryURL: support
+        ).load(documentsDirectory: documents)
+        precondition(secondLoad.isEmpty,
+                     "recovered deletion was not stable on subsequent loads")
+    }
 
     private static func testDownloadPrerequisiteResolver() throws {
         let fileManager = FileManager.default

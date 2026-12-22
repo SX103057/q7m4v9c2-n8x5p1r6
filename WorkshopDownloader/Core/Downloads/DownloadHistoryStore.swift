@@ -554,6 +554,11 @@ enum DownloadHistoryStoreError: LocalizedError {
     }
 }
 
+private struct PendingDownloadHistoryDeletion: Codable {
+    let entryID: UUID
+    let relativePaths: [String]
+}
+
 /// Persists completed downloads in Application Support.
 /// Only relative paths inside Documents are stored, never absolute sandbox paths or URLs with tokens.
 struct DownloadHistoryStore {
@@ -561,20 +566,49 @@ struct DownloadHistoryStore {
     private let directoryURL: URL?
     private let maximumEntries: Int
     private let maximumStoreBytes: Int
+    private let atomicWrite: (Data, URL) throws -> Void
 
     init(
         fileManager: FileManager = .default,
         directoryURL: URL? = nil,
         maximumEntries: Int = 100,
-        maximumStoreBytes: Int = 1_048_576
+        maximumStoreBytes: Int = 1_048_576,
+        atomicWrite: @escaping (Data, URL) throws -> Void = { data, url in
+            try data.write(to: url, options: .atomic)
+        }
     ) {
         self.fileManager = fileManager
         self.directoryURL = directoryURL
         self.maximumEntries = min(500, max(1, maximumEntries))
         self.maximumStoreBytes = min(4_194_304, max(1_024, maximumStoreBytes))
+        self.atomicWrite = atomicWrite
     }
 
-    func load() throws -> [DownloadHistoryEntry] {
+    /// Reads history and finishes an interrupted deletion before exposing the index.
+    /// Callers operating with an injected Documents directory should pass it explicitly;
+    /// production callers use the app's standard Documents directory.
+    func load(documentsDirectory: URL? = nil) throws -> [DownloadHistoryEntry] {
+        let entries = try loadEntries()
+        guard let pendingDeletion = try loadPendingDeletion() else {
+            return entries
+        }
+
+        let recoveryDocumentsDirectory: URL
+        if let documentsDirectory {
+            recoveryDocumentsDirectory = documentsDirectory
+        } else {
+            recoveryDocumentsDirectory = try defaultDocumentsDirectoryURL()
+        }
+
+        _ = try finishPendingDeletion(
+            pendingDeletion,
+            entries: entries,
+            documentsDirectory: recoveryDocumentsDirectory
+        )
+        return try loadEntries()
+    }
+
+    private func loadEntries() throws -> [DownloadHistoryEntry] {
         let storeURL = try historyFileURL()
         guard fileManager.fileExists(atPath: storeURL.path) else { return [] }
 
@@ -661,7 +695,7 @@ struct DownloadHistoryStore {
 
         // Check capacity before inspecting output files. Callers also preflight
         // this before starting a network request; this is the final race-safe guard.
-        var entries = try load()
+        var entries = try load(documentsDirectory: documentsDirectory)
         try ensureCapacity(entries.count)
 
         var relativePaths: [String] = []
@@ -709,43 +743,28 @@ struct DownloadHistoryStore {
         return sortedEntries
     }
 
-    /// Deletes the entry's app-owned regular files before removing its history record.
-    /// Every path is re-resolved beneath Documents; missing files are tolerated and symlinks
-    /// that resolve outside the container are never followed or removed.
+    /// Deletion is a recoverable transaction: persist intent first, then remove files,
+    /// update the index, and finally clear the journal. A failed phase is replayed by load().
     func remove(
         id: UUID,
         documentsDirectory: URL
     ) throws -> [DownloadHistoryEntry] {
-        let entries = try load()
+        let entries = try load(documentsDirectory: documentsDirectory)
         guard let entry = entries.first(where: { $0.id == id }) else {
             return entries
         }
 
-        let filesToDelete = entry.relativePaths.compactMap {
-            Self.existingFileURL(
-                for: $0,
-                documentsDirectory: documentsDirectory,
-                fileManager: fileManager
-            )
-        }
+        let pendingDeletion = PendingDownloadHistoryDeletion(
+            entryID: entry.id,
+            relativePaths: entry.relativePaths
+        )
+        try savePendingDeletion(pendingDeletion)
 
-        do {
-            for fileURL in filesToDelete {
-                try fileManager.removeItem(at: fileURL)
-            }
-            try Self.removeEmptyDownloadDirectories(
-                for: entry.relativePaths,
-                documentsDirectory: documentsDirectory
-            )
-        } catch let error as DownloadHistoryStoreError {
-            throw error
-        } catch {
-            throw DownloadHistoryStoreError.fileDeletionFailed
-        }
-
-        let remaining = entries.filter { $0.id != id }
-        try save(remaining)
-        return remaining
+        return try finishPendingDeletion(
+            pendingDeletion,
+            entries: entries,
+            documentsDirectory: documentsDirectory
+        )
     }
 
     static func isSafeRelativePath(_ path: String) -> Bool {
@@ -907,6 +926,126 @@ struct DownloadHistoryStore {
         return directory.appendingPathComponent("download-history.json")
     }
 
+    private func pendingDeletionFileURL() throws -> URL {
+        let historyURL = try historyFileURL()
+        return historyURL.deletingLastPathComponent()
+            .appendingPathComponent("download-history-pending-deletion.json")
+    }
+
+    private func loadPendingDeletion() throws -> PendingDownloadHistoryDeletion? {
+        let url = try pendingDeletionFileURL()
+        guard fileManager.fileExists(atPath: url.path) else { return nil }
+
+        let attributes = try fileManager.attributesOfItem(atPath: url.path)
+        guard let number = attributes[.size] as? NSNumber else {
+            throw DownloadHistoryStoreError.invalidRecord
+        }
+        let byteCount = number.intValue
+        guard byteCount >= 0, byteCount <= maximumStoreBytes else {
+            throw DownloadHistoryStoreError.storeTooLarge
+        }
+
+        let data = try Data(contentsOf: url, options: .mappedIfSafe)
+        guard data.count <= maximumStoreBytes else {
+            throw DownloadHistoryStoreError.storeTooLarge
+        }
+
+        let pendingDeletion: PendingDownloadHistoryDeletion
+        do {
+            pendingDeletion = try JSONDecoder().decode(
+                PendingDownloadHistoryDeletion.self,
+                from: data
+            )
+        } catch {
+            throw DownloadHistoryStoreError.invalidRecord
+        }
+        guard Self.isValidPendingDeletion(pendingDeletion) else {
+            throw DownloadHistoryStoreError.invalidRecord
+        }
+        return pendingDeletion
+    }
+
+    private func savePendingDeletion(_ pendingDeletion: PendingDownloadHistoryDeletion) throws {
+        guard Self.isValidPendingDeletion(pendingDeletion) else {
+            throw DownloadHistoryStoreError.invalidRecord
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let data = try encoder.encode(pendingDeletion)
+        guard data.count <= maximumStoreBytes else {
+            throw DownloadHistoryStoreError.storeTooLarge
+        }
+        try writeAtomically(data, to: pendingDeletionFileURL())
+    }
+
+    private func finishPendingDeletion(
+        _ pendingDeletion: PendingDownloadHistoryDeletion,
+        entries: [DownloadHistoryEntry],
+        documentsDirectory: URL
+    ) throws -> [DownloadHistoryEntry] {
+        do {
+            for relativePath in pendingDeletion.relativePaths {
+                guard let fileURL = Self.existingFileURL(
+                    for: relativePath,
+                    documentsDirectory: documentsDirectory,
+                    fileManager: fileManager
+                ) else {
+                    // Missing files and symlinks are deliberately not followed.
+                    continue
+                }
+                try fileManager.removeItem(at: fileURL)
+            }
+            try Self.removeEmptyDownloadDirectories(
+                for: pendingDeletion.relativePaths,
+                documentsDirectory: documentsDirectory
+            )
+        } catch let error as DownloadHistoryStoreError {
+            throw error
+        } catch {
+            // The journal remains on disk so a later load can retry any partial deletion.
+            throw DownloadHistoryStoreError.fileDeletionFailed
+        }
+
+        let remaining = entries.filter { $0.id != pendingDeletion.entryID }
+        try save(remaining)
+        // Clear only after the updated history index is safely persisted.
+        try clearPendingDeletion()
+        return remaining
+    }
+
+    private func clearPendingDeletion() throws {
+        let url = try pendingDeletionFileURL()
+        guard fileManager.fileExists(atPath: url.path) else { return }
+        do {
+            try fileManager.removeItem(at: url)
+        } catch {
+            throw DownloadHistoryStoreError.storageUnavailable
+        }
+    }
+
+    private func defaultDocumentsDirectoryURL() throws -> URL {
+        do {
+            return try fileManager.url(
+                for: .documentDirectory,
+                in: .userDomainMask,
+                appropriateFor: nil,
+                create: true
+            )
+        } catch {
+            throw DownloadHistoryStoreError.storageUnavailable
+        }
+    }
+
+    private func writeAtomically(_ data: Data, to url: URL) throws {
+        do {
+            try atomicWrite(data, url)
+        } catch let error as DownloadHistoryStoreError {
+            throw error
+        } catch {
+            throw DownloadHistoryStoreError.storageUnavailable
+        }
+    }
+
     private func save(_ entries: [DownloadHistoryEntry]) throws {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
@@ -917,7 +1056,7 @@ struct DownloadHistoryStore {
         }
 
         do {
-            try data.write(to: historyFileURL(), options: .atomic)
+            try writeAtomically(data, to: historyFileURL())
         } catch let error as DownloadHistoryStoreError {
             throw error
         } catch {
@@ -956,6 +1095,15 @@ struct DownloadHistoryStore {
             throw DownloadHistoryStoreError.fileMissing
         }
         return (relative, size.int64Value)
+    }
+
+    private static func isValidPendingDeletion(
+        _ pendingDeletion: PendingDownloadHistoryDeletion
+    ) -> Bool {
+        !pendingDeletion.relativePaths.isEmpty
+            && pendingDeletion.relativePaths.count <= 10_000
+            && pendingDeletion.relativePaths.allSatisfy(isSafeRelativePath)
+            && Set(pendingDeletion.relativePaths).count == pendingDeletion.relativePaths.count
     }
 
     private static func isValidEntry(_ entry: DownloadHistoryEntry) -> Bool {
