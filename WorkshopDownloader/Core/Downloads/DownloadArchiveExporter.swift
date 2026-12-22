@@ -23,7 +23,7 @@ enum DownloadArchiveExporterError: LocalizedError {
         case .invalidArchiveName:
             return "导出文件名无效。"
         case .archiveTooLarge:
-            return "Mod 文件总量超过当前 ZIP 导出上限（2 GiB）。"
+            return "Mod 原始文件总量超过导出内容上限（2 GiB）。"
         case .fileChanged(let path):
             return "打包期间文件发生变化，已取消导出：\(path)"
         case .destinationUnavailable:
@@ -87,12 +87,13 @@ enum DownloadArchiveExporter {
         return crc
     }
 
+    /// The limit applies to combined source-file bytes; ZIP metadata overhead is not counted.
     static func createArchive(
         relativePaths: [String],
         fileName: String,
         documentsDirectory: URL,
         temporaryDirectory: URL,
-        maximumArchiveBytes: UInt64 = 2 * 1024 * 1024 * 1024,
+        maximumPayloadBytes: UInt64 = 2 * 1024 * 1024 * 1024,
         fileManager: FileManager = .default
     ) throws -> URL {
         guard !relativePaths.isEmpty else {
@@ -101,7 +102,7 @@ enum DownloadArchiveExporter {
         guard relativePaths.count <= maximumFileCount else {
             throw DownloadArchiveExporterError.tooManyFiles
         }
-        guard maximumArchiveBytes > 0 else {
+        guard maximumPayloadBytes > 0 else {
             throw DownloadArchiveExporterError.archiveTooLarge
         }
         guard !fileName.isEmpty,
@@ -170,7 +171,7 @@ enum DownloadArchiveExporter {
                 throw DownloadArchiveExporterError.archiveTooLarge
             }
             let (nextTotal, overflow) = totalBytes.addingReportingOverflow(fileSize)
-            guard !overflow, nextTotal <= maximumArchiveBytes else {
+            guard !overflow, nextTotal <= maximumPayloadBytes else {
                 throw DownloadArchiveExporterError.archiveTooLarge
             }
             totalBytes = nextTotal
@@ -229,7 +230,7 @@ enum DownloadArchiveExporter {
                 try output.write(contentsOf: header)
                 try output.write(contentsOf: source.archivePathData)
 
-                try copyAndVerify(source, to: output, maximumArchiveBytes: maximumArchiveBytes)
+                try copyAndVerify(source, to: output, maximumPayloadBytes: maximumPayloadBytes)
                 centralEntries.append(
                     CentralDirectoryEntry(
                         archivePathData: source.archivePathData,
@@ -310,7 +311,7 @@ enum DownloadArchiveExporter {
     private static func copyAndVerify(
         _ source: SourceFile,
         to output: FileHandle,
-        maximumArchiveBytes: UInt64
+        maximumPayloadBytes: UInt64
     ) throws {
         let input = try FileHandle(forReadingFrom: source.fileURL)
         defer { try? input.close() }
@@ -319,7 +320,7 @@ enum DownloadArchiveExporter {
         var runningCRC: UInt32 = 0xFFFFFFFF
         while let chunk = try input.read(upToCount: ioBufferSize), !chunk.isEmpty {
             let (nextBytes, overflow) = copiedBytes.addingReportingOverflow(UInt64(chunk.count))
-            guard !overflow, nextBytes <= maximumArchiveBytes else {
+            guard !overflow, nextBytes <= maximumPayloadBytes else {
                 throw DownloadArchiveExporterError.archiveTooLarge
             }
             copiedBytes = nextBytes

@@ -1661,6 +1661,8 @@ enum ManifestParserSmokeTests {
             "ZIP exporter CRC32 implementation does not match the standard check vector"
         )
 
+        // Bound the combined source payload, not the ZIP container's metadata overhead.
+        let maximumPayloadBytes = UInt64(manifestData.count + textureData.count + libraryData.count)
         let archiveURL = try DownloadArchiveExporter.createArchive(
             relativePaths: [
                 "Downloads/ArchiveFixture/mod.json",
@@ -1670,9 +1672,18 @@ enum ManifestParserSmokeTests {
             fileName: "Workshop-ArchiveFixture.zip",
             documentsDirectory: documents,
             temporaryDirectory: exportTemporaryDirectory,
-            maximumArchiveBytes: 1_048_576
+            maximumPayloadBytes: maximumPayloadBytes
         )
         defer { try? fileManager.removeItem(at: archiveURL) }
+
+        let archiveAttributes = try fileManager.attributesOfItem(atPath: archiveURL.path)
+        guard let archiveSize = (archiveAttributes[.size] as? NSNumber)?.uint64Value else {
+            preconditionFailure("ZIP archive size was unavailable after export")
+        }
+        precondition(
+            archiveSize > maximumPayloadBytes,
+            "ZIP metadata overhead was incorrectly counted against the source payload limit"
+        )
 
         let integrity = try runArchiveUtility(["-t", archiveURL.path])
         precondition(integrity.status == 0, "system unzip rejected the exported multi-file archive")
@@ -1744,9 +1755,9 @@ enum ManifestParserSmokeTests {
                 fileName: "too-large.zip",
                 documentsDirectory: documents,
                 temporaryDirectory: exportTemporaryDirectory,
-                maximumArchiveBytes: 8
+                maximumPayloadBytes: 8
             )
-            preconditionFailure("ZIP exporter ignored the configured archive size limit")
+            preconditionFailure("ZIP exporter ignored the configured source payload limit")
         } catch DownloadArchiveExporterError.archiveTooLarge {
             // Expected: bounded export protects available device storage.
         }
