@@ -936,6 +936,13 @@ struct DownloadHistoryStore {
         let url = try pendingDeletionFileURL()
         guard fileManager.fileExists(atPath: url.path) else { return nil }
 
+        var journalMetadata = stat()
+        let journalStatus = url.path.withCString { Darwin.lstat($0, &journalMetadata) }
+        guard journalStatus == 0,
+              (journalMetadata.st_mode & S_IFMT) == S_IFREG else {
+            throw DownloadHistoryStoreError.invalidRecord
+        }
+
         let attributes = try fileManager.attributesOfItem(atPath: url.path)
         guard let number = attributes[.size] as? NSNumber else {
             throw DownloadHistoryStoreError.invalidRecord
@@ -983,6 +990,14 @@ struct DownloadHistoryStore {
         entries: [DownloadHistoryEntry],
         documentsDirectory: URL
     ) throws -> [DownloadHistoryEntry] {
+        guard let entry = entries.first(where: { $0.id == pendingDeletion.entryID }) else {
+            try clearPendingDeletion()
+            return entries
+        }
+        guard entry.relativePaths == pendingDeletion.relativePaths else {
+            throw DownloadHistoryStoreError.invalidRecord
+        }
+
         do {
             for relativePath in pendingDeletion.relativePaths {
                 guard let fileURL = Self.existingFileURL(

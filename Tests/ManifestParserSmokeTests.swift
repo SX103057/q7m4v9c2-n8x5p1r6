@@ -1118,6 +1118,78 @@ enum ManifestParserSmokeTests {
         ).load(documentsDirectory: documents)
         precondition(secondLoad.isEmpty,
                      "recovered deletion was not stable on subsequent loads")
+
+        // A journal with a known entry ID but different paths must never be replayed.
+        let unownedDirectory = documents.appendingPathComponent(
+            "Downloads/Unowned",
+            isDirectory: true
+        )
+        try fileManager.createDirectory(at: unownedDirectory, withIntermediateDirectories: true)
+        let unownedFile = unownedDirectory.appendingPathComponent("keep.bin")
+        try Data("user-owned-file".utf8).write(to: unownedFile)
+
+        let trackedDirectory = documents.appendingPathComponent(
+            "Downloads/DeletionRecovery/Next",
+            isDirectory: true
+        )
+        try fileManager.createDirectory(at: trackedDirectory, withIntermediateDirectories: true)
+        let trackedFile = trackedDirectory.appendingPathComponent("tracked.zip")
+        try Data("tracked-payload".utf8).write(to: trackedFile)
+        let trackedEntry = try DownloadHistoryStore(
+            fileManager: fileManager,
+            directoryURL: support
+        ).record(
+            source: .supplyStation,
+            sourceItemID: "deletion-recovery-mismatch",
+            title: "Mismatch fixture",
+            method: .other,
+            fileURLs: [trackedFile],
+            documentsDirectory: documents
+        )[0]
+
+        let mismatchedJournal = try JSONSerialization.data(
+            withJSONObject: [
+                "entryID": trackedEntry.id.uuidString,
+                "relativePaths": ["Downloads/Unowned/keep.bin"]
+            ],
+            options: [.sortedKeys]
+        )
+        try mismatchedJournal.write(to: journalURL, options: .atomic)
+        do {
+            _ = try DownloadHistoryStore(
+                fileManager: fileManager,
+                directoryURL: support
+            ).load(documentsDirectory: documents)
+            preconditionFailure("history recovery accepted paths that did not match the entry ID")
+        } catch DownloadHistoryStoreError.invalidRecord {
+            // Expected: no file can be removed unless its path list exactly matches the history row.
+        }
+        precondition(fileManager.fileExists(atPath: unownedFile.path),
+                     "mismatched journal deleted an unrelated file")
+        precondition(fileManager.fileExists(atPath: trackedFile.path),
+                     "mismatched journal deleted the actual tracked file")
+        precondition(fileManager.fileExists(atPath: journalURL.path),
+                     "invalid mismatched journal was silently discarded")
+
+        // If an index write already removed the entry, a stale journal may only be cleared.
+        let unknownEntryJournal = try JSONSerialization.data(
+            withJSONObject: [
+                "entryID": UUID().uuidString,
+                "relativePaths": ["Downloads/Unowned/keep.bin"]
+            ],
+            options: [.sortedKeys]
+        )
+        try unknownEntryJournal.write(to: journalURL, options: .atomic)
+        let afterUnknownJournal = try DownloadHistoryStore(
+            fileManager: fileManager,
+            directoryURL: support
+        ).load(documentsDirectory: documents)
+        precondition(afterUnknownJournal.contains(where: { $0.id == trackedEntry.id }),
+                     "unknown journal ID removed an unrelated history entry")
+        precondition(fileManager.fileExists(atPath: unownedFile.path),
+                     "unknown journal ID deleted an unrelated Documents file")
+        precondition(!fileManager.fileExists(atPath: journalURL.path),
+                     "stale unknown-ID journal was not cleared")
     }
 
     private static func testDownloadPrerequisiteResolver() throws {
