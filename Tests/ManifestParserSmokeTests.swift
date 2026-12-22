@@ -148,6 +148,7 @@ enum ManifestParserSmokeTests {
         try runSmokeTest("testSteamPICSRequestAndResponseParsing") { try testSteamPICSRequestAndResponseParsing() }
         try runSmokeTest("testSteamCMPublishedFileVersionProtocol") { try testSteamCMPublishedFileVersionProtocol() }
         try runSmokeTest("testSteamQRCodeAuthenticationProtocol") { try testSteamQRCodeAuthenticationProtocol() }
+        try runSmokeTest("testSteamCMDeadlineRemainingTime") { try testSteamCMDeadlineRemainingTime() }
         try runSmokeTest("testUnsafePathsAreRejected") { try testUnsafePathsAreRejected() }
         try runSmokeTest("testTruncatedManifestIsRejected") { try testTruncatedManifestIsRejected() }
         try runSmokeTest("testCDNManifestCandidateURLs") { try testCDNManifestCandidateURLs() }
@@ -2882,6 +2883,31 @@ enum ManifestParserSmokeTests {
         precondition(currentDefaultFallback.candidates.count == 1)
         precondition(currentDefaultFallback.candidates[0].branch == "public")
         precondition(currentDefaultFallback.candidates[0].source == .currentDefault)
+    }
+
+    private static func testSteamCMDeadlineRemainingTime() throws {
+        let deadline: TimeInterval = 105
+        let initial = SteamCMDeadline.remainingTime(until: deadline, now: 100)
+        precondition(initial == 5, "initial PICS diagnostic budget was not five seconds")
+
+        // Heartbeats/noise must consume the same deadline instead of resetting it.
+        let afterFirstHeartbeat = SteamCMDeadline.remainingTime(until: deadline, now: 102)
+        let afterSecondHeartbeat = SteamCMDeadline.remainingTime(until: deadline, now: 104.8)
+        precondition(afterFirstHeartbeat == 3, "first heartbeat incorrectly reset the overall deadline")
+        precondition(afterSecondHeartbeat.map { abs($0 - 0.2) < 0.000_001 } == true,
+                     "second heartbeat incorrectly reset the overall deadline")
+        precondition(
+            SteamCMDeadline.remainingTime(until: deadline, now: 105) == nil,
+            "expired PICS diagnostic deadline still had time remaining"
+        )
+        precondition(
+            SteamCMDeadline.remainingTime(until: deadline, now: 106) == nil,
+            "expired PICS diagnostic deadline returned a positive budget"
+        )
+        precondition(
+            SteamCMDeadline.remainingTime(until: .infinity, now: 100) == nil,
+            "non-finite PICS diagnostic deadline must be rejected"
+        )
     }
 
     private static func testSteamQRCodeAuthenticationProtocol() throws {
