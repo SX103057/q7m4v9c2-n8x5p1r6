@@ -897,6 +897,8 @@ struct SteamCMAnonymousClient: Sendable {
             socket.cancel(with: .goingAway, reason: nil)
             session.invalidateAndCancel()
         })
+    }
+
     private func sendPICSPackageInfoRequest(
         packageID: UInt32,
         jobID: UInt64,
