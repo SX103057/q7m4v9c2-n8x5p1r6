@@ -61,7 +61,8 @@ enum DownloadArchiveExporter {
     private static let utf8Flag: UInt16 = 0x0800
     private static let dosDate1980January1: UInt16 = 0x0021
     private static let ioBufferSize = 1_048_576
-    private static let maximumFileCount = 65_535
+    // 0xFFFF is the ZIP64 sentinel in the classic EOCD entry-count fields.
+    private static let maximumFileCount = Int(UInt16.max) - 1
     private static let maximumZIP32Value = UInt64(UInt32.max)
 
     private struct SourceFile {
@@ -167,7 +168,7 @@ enum DownloadArchiveExporter {
                 throw DownloadArchiveExporterError.fileUnavailable(relativePath)
             }
             let fileSize = sizeNumber.uint64Value
-            guard fileSize <= maximumZIP32Value else {
+            guard fileSize < maximumZIP32Value else {
                 throw DownloadArchiveExporterError.archiveTooLarge
             }
             let (nextTotal, overflow) = totalBytes.addingReportingOverflow(fileSize)
@@ -271,7 +272,7 @@ enum DownloadArchiveExporter {
                 throw DownloadArchiveExporterError.archiveTooLarge
             }
             let centralDirectorySize = centralDirectoryEnd - UInt64(centralDirectoryOffset)
-            guard centralDirectorySize <= maximumZIP32Value else {
+            guard centralDirectorySize < maximumZIP32Value else {
                 throw DownloadArchiveExporterError.archiveTooLarge
             }
 
@@ -342,8 +343,13 @@ enum DownloadArchiveExporter {
         return crc
     }
 
+    /// ZIP32 EOCD uses 0xFFFFFFFF as the ZIP64 sentinel, not a usable classic value.
+    static func isClassicZIP32ValueRepresentable(_ value: UInt64) -> Bool {
+        value < maximumZIP32Value
+    }
+
     private static func checkedOffset(_ offset: UInt64) throws -> UInt32 {
-        guard offset <= maximumZIP32Value else {
+        guard isClassicZIP32ValueRepresentable(offset) else {
             throw DownloadArchiveExporterError.archiveTooLarge
         }
         return UInt32(offset)

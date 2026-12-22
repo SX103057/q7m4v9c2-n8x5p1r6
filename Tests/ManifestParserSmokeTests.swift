@@ -1633,6 +1633,30 @@ enum ManifestParserSmokeTests {
     }
 
     private static func testDownloadArchiveExporter() throws {
+        precondition(
+            DownloadArchiveExporter.isClassicZIP32ValueRepresentable(UInt64(UInt32.max) - 1),
+            "ZIP32 must accept the value immediately below the ZIP64 sentinel"
+        )
+        precondition(
+            !DownloadArchiveExporter.isClassicZIP32ValueRepresentable(UInt64(UInt32.max)),
+            "ZIP32 must reject the ZIP64 sentinel value when ZIP64 records are not written"
+        )
+
+        do {
+            let sentinelEntryCountPaths = Array(
+                repeating: "Downloads/ArchiveFixture/file.bin",
+                count: Int(UInt16.max)
+            )
+            _ = try DownloadArchiveExporter.createArchive(
+                relativePaths: sentinelEntryCountPaths,
+                fileName: "too-many-entries.zip",
+                documentsDirectory: FileManager.default.temporaryDirectory,
+                temporaryDirectory: FileManager.default.temporaryDirectory
+            )
+            preconditionFailure("ZIP32 exporter accepted the 0xFFFF ZIP64 entry-count sentinel")
+        } catch DownloadArchiveExporterError.tooManyFiles {
+            // Expected: 0xFFFF in EOCD means ZIP64, which this exporter does not implement.
+        }
         let fileManager = FileManager.default
         let root = fileManager.temporaryDirectory
             .appendingPathComponent("WorkshopDownloader-Archive-\(UUID().uuidString)", isDirectory: true)
