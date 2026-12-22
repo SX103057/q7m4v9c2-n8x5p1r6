@@ -2970,17 +2970,33 @@ enum ManifestParserSmokeTests {
         precondition(decodedNonAuthed.header.jobIDSource == 7)
         precondition(decodedNonAuthed.header.targetJobName == "Authentication.BeginAuthSessionViaQR#1")
 
-        let accountSession = SteamCMAccountSession(
+        let expectedInitialSteamID: UInt64 = 0x0110000100000000
+        let firstLoginSession = SteamCMAccountSession(
             accountName: "test-account",
             refreshToken: "test-refresh-token"
         )
-        let logonPacket = try SteamCMMessageBuilder.authenticatedLogonPacket(account: accountSession)
-        let decodedLogon = try SteamCMPacketCodec.decode(logonPacket)
-        precondition(decodedLogon.messageID == SteamCMMessageBuilder.messageClientLogon)
-        let logonFields = try SteamProtobufMessage.decode(decodedLogon.body)
-        precondition(SteamProtobufMessage.firstString(50, in: logonFields) == "test-account")
-        precondition(SteamProtobufMessage.firstString(108, in: logonFields) == "test-refresh-token")
-        precondition(decodedLogon.header.steamID == ((UInt64(1) << 56) | (UInt64(1) << 52)))
+        let rememberedLoginSession = SteamCMAccountSession(
+            accountName: "test-account",
+            refreshToken: "test-refresh-token",
+            steamID64: 76561198000000000
+        )
+        precondition(
+            rememberedLoginSession.steamID64 != nil,
+            "remembered-session fixture must contain the authenticated SteamID"
+        )
+
+        for accountSession in [firstLoginSession, rememberedLoginSession] {
+            let logonPacket = try SteamCMMessageBuilder.authenticatedLogonPacket(account: accountSession)
+            let decodedLogon = try SteamCMPacketCodec.decode(logonPacket)
+            precondition(decodedLogon.messageID == SteamCMMessageBuilder.messageClientLogon)
+            let logonFields = try SteamProtobufMessage.decode(decodedLogon.body)
+            precondition(SteamProtobufMessage.firstString(50, in: logonFields) == "test-account")
+            precondition(SteamProtobufMessage.firstString(108, in: logonFields) == "test-refresh-token")
+            precondition(
+                decodedLogon.header.steamID == expectedInitialSteamID,
+                "initial authenticated LogOn header must use the zero-account Desktop SteamID"
+            )
+        }
     }
 
     private static func testSteamPICSRequestAndResponseParsing() throws {
