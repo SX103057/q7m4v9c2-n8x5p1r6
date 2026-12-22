@@ -821,7 +821,7 @@ struct SteamCMAnonymousClient: Sendable {
                 }
                 // Stop the AppInfo watchdog before optional diagnostics; PackageInfo retains its own five-second deadline.
                 deadlineTask.cancel()
-                guard !timeoutFlag.didFire {
+                guard !timeoutFlag.didFire else {
                     throw SteamCMProtocolError.serviceResponseTimedOut
                 }
                 // This package lookup is diagnostic only; it must not block public AppInfo.
