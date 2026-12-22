@@ -593,7 +593,13 @@ struct SteamCMAnonymousClient: Sendable {
             guard let remaining = SteamCMDeadline.remainingTime(until: requestDeadline, now: ProcessInfo.processInfo.systemUptime) else {
                 throw SteamCMProtocolError.serviceResponseTimedOut
             }
-            servers = try await loadCMServers(timeoutInterval: min(directoryTimeout, remaining))
+            let directoryBudget = min(directoryTimeout, remaining)
+            // URLRequest.timeoutInterval is an inactivity timeout and may reset as bytes arrive.
+            // Keep a separate absolute deadline so a slow-drip directory response cannot
+            // consume the entire PICS lookup budget before any CM endpoint is attempted.
+            servers = try await withServiceAttemptTimeout(seconds: directoryBudget) {
+                try await self.loadCMServers(timeoutInterval: directoryBudget)
+            }
         } catch is CancellationError {
             throw CancellationError()
         } catch {

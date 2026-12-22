@@ -3263,6 +3263,8 @@ enum ManifestParserSmokeTests {
             "non-finite PICS diagnostic deadline must be rejected"
         )
         precondition(SteamCMDeadline.attemptDeadline(globalDeadline: 140, now: 100, maximumDuration: 15) == 115)
+        precondition(SteamCMDeadline.attemptDeadline(globalDeadline: 140, now: 100, maximumDuration: 3) == 103)
+        precondition(SteamCMDeadline.attemptDeadline(globalDeadline: 102, now: 100, maximumDuration: 3) == 102)
         precondition(SteamCMDeadline.attemptDeadline(globalDeadline: 108, now: 100, maximumDuration: 15) == 108)
         precondition(SteamCMDeadline.attemptDeadline(globalDeadline: 100, now: 100, maximumDuration: 15) == nil)
         precondition(SteamCMDeadline.attemptDeadline(globalDeadline: 140, now: 100, maximumDuration: .infinity) == nil)
