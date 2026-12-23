@@ -670,7 +670,10 @@ struct SteamCMAnonymousClient: Sendable {
                     endpoint,
                     measuredAt: ProcessInfo.processInfo.systemUptime
                 )
-                diagnosticLog("Steam public AppInfo metadata: appID=\(appID), workshopdepot=\(depotID.map { String($0) } ?? "missing"), workshopBranchManifestCount=\(metadata.workshopDepotManifests.count), common.FreeToDownload=\(freeToDownload).")
+                diagnosticLog("Steam public AppInfo metadata: appID=\(appID), workshopdepot=\(depotID.map { String($0) } ?? "missing"), workshopBranchManifestCount=\(metadata.workshopDepotManifests.count), appBranchCount=\(metadata.appBranches.count), common.FreeToDownload=\(freeToDownload).")
+                let visibleBranches = metadata.appBranches.filter { $0.passwordRequired != true }
+                let visibleBranchNames = visibleBranches.prefix(10).map(\.name).joined(separator: ",")
+                diagnosticLog("Steam PICS app branch raw key order: appID=\(appID), publicBranchCount=\(visibleBranches.count), firstPublicBranches=[\(visibleBranchNames)], truncated=\(visibleBranches.count > 10); this order is diagnostic only and is not asserted to be Workshop compatibility order.")
                 diagnosticLog("PICS AppInfo successful endpoint=\(endpoint), elapsedMs=\(elapsedMilliseconds); endpoint cached for up to 180s.")
                 diagnosticLog(
                     depotID.map { "Steam public AppInfo resolved workshopdepot=\($0)." }

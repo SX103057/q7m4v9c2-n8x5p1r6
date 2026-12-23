@@ -2733,10 +2733,16 @@ enum ManifestParserSmokeTests {
         let appMetadata = try SteamAppInfoParser.metadata(from: Data(appInfo.utf8) + Data([0]))
         precondition(appMetadata.workshopDepotID == 646571)
         precondition(appMetadata.freeToDownload == nil, "missing FreeToDownload must remain unknown")
+        precondition(appMetadata.appBranches.isEmpty, "missing depots.branches must remain an empty list")
 
         let branchAppInfo = """
         "appinfo" {
             "depots" {
+                "branches" {
+                    "public" { "buildid" "100" "description" "Default" "timeupdated" "1700000000" "pwdrequired" "0" }
+                    "z-preview" { "buildid" "300" "description" "Preview" "timeupdated" "1700000300" "pwdrequired" "0" }
+                    "a-legacy" { "buildid" "50" "description" "Legacy" "timeupdated" "1699999900" "pwdrequired" "1" }
+                }
                 "workshopdepot" "646571"
                 "646571" {
                     "manifests" {
@@ -2754,8 +2760,15 @@ enum ManifestParserSmokeTests {
                 SteamAppInfoDepotManifest(branch: "public", manifestID: 1_234_567_890_123_456_789),
                 SteamAppInfoDepotManifest(branch: "public-beta", manifestID: 1_234_567_890_123_456_790)
             ],
-            "Workshop depot branch map must come from exact AppInfo manifest IDs"
+            "Existing Workshop depot metadata must remain unchanged"
         )
+        precondition(branchMetadata.appBranches.map(\.name) == ["public", "z-preview", "a-legacy"])
+        precondition(branchMetadata.appBranches.map(\.orderIndex) == [0, 1, 2])
+        precondition(branchMetadata.appBranches[0].buildID == "100")
+        precondition(branchMetadata.appBranches[0].description == "Default")
+        precondition(branchMetadata.appBranches[0].timeUpdated == 1_700_000_000)
+        precondition(branchMetadata.appBranches[0].passwordRequired == false)
+        precondition(branchMetadata.appBranches[2].passwordRequired == true)
 
         // Steam CM PICS AppInfo/PackageInfo buffers use binary KeyValues, whose
         // null-terminated names and strings legitimately contain NUL bytes.
@@ -2842,12 +2855,26 @@ enum ManifestParserSmokeTests {
         appendBinaryString("FreeToDownload", "0", to: &binaryAppInfo)
         appendBinaryObjectEnd(to: &binaryAppInfo)
         appendBinaryObjectStart("depots", to: &binaryAppInfo)
+        appendBinaryObjectStart("branches", to: &binaryAppInfo)
+        appendBinaryObjectStart("public", to: &binaryAppInfo)
+        appendBinaryString("buildid", "100", to: &binaryAppInfo)
+        appendBinaryString("pwdrequired", "0", to: &binaryAppInfo)
+        appendBinaryObjectEnd(to: &binaryAppInfo)
+        appendBinaryObjectStart("z-preview", to: &binaryAppInfo)
+        appendBinaryString("buildid", "300", to: &binaryAppInfo)
+        appendBinaryString("pwdrequired", "0", to: &binaryAppInfo)
+        appendBinaryObjectEnd(to: &binaryAppInfo)
+        appendBinaryObjectEnd(to: &binaryAppInfo)
         appendBinaryString("workshopdepot", "646571", to: &binaryAppInfo)
         appendBinaryObjectEnd(to: &binaryAppInfo)
         appendBinaryObjectEnd(to: &binaryAppInfo)
         let binaryMetadata = try SteamAppInfoParser.metadata(from: binaryAppInfo)
         precondition(binaryMetadata.freeToDownload == false)
         precondition(binaryMetadata.workshopDepotID == 646571)
+        precondition(binaryMetadata.appBranches.map(\.name) == ["public", "z-preview"])
+        precondition(binaryMetadata.appBranches.map(\.orderIndex) == [0, 1])
+        precondition(binaryMetadata.appBranches[1].buildID == "300")
+        precondition(binaryMetadata.appBranches[1].passwordRequired == false)
 
         let freeToDownloadAppInfo = """
         "appinfo" {

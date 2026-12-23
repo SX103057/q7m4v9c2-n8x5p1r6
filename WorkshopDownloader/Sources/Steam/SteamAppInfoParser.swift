@@ -29,12 +29,25 @@ struct SteamAppInfoDepotManifest: Equatable, Sendable {
     let manifestID: UInt64
 }
 
+/// Branch metadata parsed from appinfo.depots.branches.
+/// orderIndex is serialized KeyValues order, not yet asserted to be Workshop compatibility order.
+struct SteamAppBetaBranch: Equatable, Sendable {
+    let name: String
+    let buildID: String?
+    let description: String?
+    let timeUpdated: UInt64?
+    let passwordRequired: Bool?
+    let orderIndex: Int
+}
+
 struct SteamAppInfoMetadata: Equatable, Sendable {
     let workshopDepotID: UInt32?
     let freeToDownload: Bool?
-    /// Steam's actual branch-to-manifest mapping for the Workshop depot.
-    /// This is deliberately separate from Workshop author snapshot compatibility bounds.
+    /// Current parser output for manifests nested under the depot pointed to by workshopdepot.
+    /// Do not assume these IDs are the same identifier as a Workshop author's item snapshot.
     let workshopDepotManifests: [SteamAppInfoDepotManifest]
+    /// Branch metadata in the original serialized order from appinfo.depots.branches.
+    let appBranches: [SteamAppBetaBranch]
 }
 
 enum SteamAppInfoParser {
@@ -43,9 +56,14 @@ enum SteamAppInfoParser {
     private static let maximumDepth = 48
     private static let maximumTokenLength = 16 * 1024
 
+    private struct ObjectNode {
+        let values: [String: Node]
+        let orderedKeys: [String]
+    }
+
     private enum Node {
         case scalar(String)
-        case object([String: Node])
+        case object(ObjectNode)
         case opaque
     }
 
@@ -68,19 +86,52 @@ enum SteamAppInfoParser {
 
         let appInfoValues: [String: Node]
         if let wrapped = root["appinfo"] {
-            guard case .object(let values) = wrapped else {
+            guard case .object(let object) = wrapped else {
                 throw SteamAppInfoParserError.malformedKeyValues
             }
-            appInfoValues = values
+            appInfoValues = object.values
         } else {
             appInfoValues = root
         }
 
         var workshopDepotID: UInt32?
         var workshopDepotManifests: [SteamAppInfoDepotManifest] = []
+        var appBranches: [SteamAppBetaBranch] = []
         if let depotsNode = appInfoValues["depots"] {
-            guard case .object(let depots) = depotsNode else {
+            guard case .object(let depotsObject) = depotsNode else {
                 throw SteamAppInfoParserError.malformedKeyValues
+            }
+            let depots = depotsObject.values
+            if let branchesNode = depots["branches"] {
+                guard case .object(let branchesObject) = branchesNode else {
+                    throw SteamAppInfoParserError.malformedKeyValues
+                }
+                for (orderIndex, branchName) in branchesObject.orderedKeys.enumerated() {
+                    guard let branchNode = branchesObject.values[branchName.lowercased()],
+                          case .object(let branchInfo) = branchNode else {
+                        throw SteamAppInfoParserError.malformedKeyValues
+                    }
+                    func stringValue(_ key: String) -> String? {
+                        guard case .scalar(let value)? = branchInfo.values[key] else { return nil }
+                        return value
+                    }
+                    let passwordRequired: Bool?
+                    switch stringValue("pwdrequired")?.lowercased() {
+                    case "1", "true": passwordRequired = true
+                    case "0", "false": passwordRequired = false
+                    default: passwordRequired = nil
+                    }
+                    appBranches.append(
+                        SteamAppBetaBranch(
+                            name: branchName,
+                            buildID: stringValue("buildid"),
+                            description: stringValue("description"),
+                            timeUpdated: stringValue("timeupdated").flatMap(UInt64.init),
+                            passwordRequired: passwordRequired,
+                            orderIndex: orderIndex
+                        )
+                    )
+                }
             }
             if let workshopNode = depots["workshopdepot"] {
                 guard case .scalar(let rawValue) = workshopNode,
@@ -95,19 +146,20 @@ enum SteamAppInfoParser {
             // Never infer this branch name from a Workshop item's game_branch_min/max.
             if let workshopDepotID,
                let workshopDepotNode = depots[String(workshopDepotID)] {
-                guard case .object(let workshopDepot) = workshopDepotNode else {
+                guard case .object(let workshopDepotObject) = workshopDepotNode else {
                     throw SteamAppInfoParserError.malformedKeyValues
                 }
-                if let manifestsNode = workshopDepot["manifests"] {
-                    guard case .object(let manifests) = manifestsNode else {
+                if let manifestsNode = workshopDepotObject.values["manifests"] {
+                    guard case .object(let manifestsObject) = manifestsNode else {
                         throw SteamAppInfoParserError.malformedKeyValues
                     }
-                    for branch in manifests.keys.sorted() {
-                        guard let manifestNode = manifests[branch],
+                    let manifests = manifestsObject.values
+                    for branch in manifestsObject.orderedKeys {
+                        guard let manifestNode = manifests[branch.lowercased()],
                               case .object(let manifestInfo) = manifestNode else {
                             throw SteamAppInfoParserError.malformedKeyValues
                         }
-                        guard case .scalar(let rawManifestID)? = manifestInfo["gid"],
+                        guard case .scalar(let rawManifestID)? = manifestInfo.values["gid"],
                               let manifestID = UInt64(rawManifestID),
                               manifestID > 0 else {
                             continue
@@ -122,10 +174,10 @@ enum SteamAppInfoParser {
 
         var freeToDownload: Bool?
         if let commonNode = appInfoValues["common"] {
-            guard case .object(let common) = commonNode else {
+            guard case .object(let commonObject) = commonNode else {
                 throw SteamAppInfoParserError.malformedKeyValues
             }
-            if let freeNode = common["freetodownload"] {
+            if let freeNode = commonObject.values["freetodownload"] {
                 guard case .scalar(let rawValue) = freeNode else {
                     throw SteamAppInfoParserError.malformedKeyValues
                 }
@@ -140,7 +192,8 @@ enum SteamAppInfoParser {
         return SteamAppInfoMetadata(
             workshopDepotID: workshopDepotID,
             freeToDownload: freeToDownload,
-            workshopDepotManifests: workshopDepotManifests
+            workshopDepotManifests: workshopDepotManifests,
+            appBranches: appBranches
         )
     }
 
@@ -158,7 +211,7 @@ enum SteamAppInfoParser {
             guard case .object(let object) = wrapped else {
                 throw SteamAppInfoParserError.malformedKeyValues
             }
-            values = object
+            values = object.values
         } else {
             values = root
         }
@@ -182,9 +235,10 @@ enum SteamAppInfoParser {
         }
         let keyValuesBuffer = Data(buffer.dropFirst(4))
         let root = try parseRoot(from: keyValuesBuffer)
-        guard case .object(let packageValues) = root[String(packageID)] else {
+        guard case .object(let packageObject) = root[String(packageID)] else {
             throw SteamAppInfoParserError.malformedKeyValues
         }
+        let packageValues = packageObject.values
         guard case .scalar(let rawPackageID) = packageValues["packageid"],
               UInt32(rawPackageID) == packageID else {
             throw SteamAppInfoParserError.malformedKeyValues
@@ -203,11 +257,11 @@ enum SteamAppInfoParser {
     ) throws -> (containsAppID: Bool, containsDepotID: Bool, appIDCount: Int, depotIDCount: Int) {
         func identifiers(_ key: String) throws -> Set<UInt32> {
             guard let node = values[key] else { return [] }
-            guard case .object(let children) = node else {
+            guard case .object(let childrenObject) = node else {
                 throw SteamAppInfoParserError.malformedKeyValues
             }
             var result = Set<UInt32>()
-            for child in children.values {
+            for child in childrenObject.values.values {
                 guard case .scalar(let raw) = child, let id = UInt32(raw) else {
                     throw SteamAppInfoParserError.malformedKeyValues
                 }
@@ -324,7 +378,7 @@ enum SteamAppInfoParser {
                 guard offset == bytes.count else {
                     throw SteamAppInfoParserError.malformedKeyValues
                 }
-                return root
+                return root.values
             } catch SteamAppInfoParserError.malformedKeyValues {
                 let previousByte = offset > 0 && offset <= bytes.count ? bytes[offset - 1] : nil
                 throw SteamAppInfoParserError.malformedKeyValuesAt(
@@ -334,17 +388,18 @@ enum SteamAppInfoParser {
             }
         }
 
-        private mutating func parseObject(depth: Int, expectsEnd: Bool) throws -> [String: Node] {
+        private mutating func parseObject(depth: Int, expectsEnd: Bool) throws -> ObjectNode {
             guard depth <= maximumDepth else {
                 throw SteamAppInfoParserError.malformedKeyValues
             }
             var values: [String: Node] = [:]
+            var orderedKeys: [String] = []
             while offset < bytes.count {
                 let type = bytes[offset]
                 offset += 1
                 if type == 8 || type == 11 {
-                    if expectsEnd { return values }
-                    if offset == bytes.count { return values }
+                    if expectsEnd { return ObjectNode(values: values, orderedKeys: orderedKeys) }
+                    if offset == bytes.count { return ObjectNode(values: values, orderedKeys: orderedKeys) }
                     throw SteamAppInfoParserError.malformedKeyValues
                 }
                 try recordToken()
@@ -356,31 +411,34 @@ enum SteamAppInfoParser {
                     throw SteamAppInfoParserError.malformedKeyValues
                 }
                 let normalizedKey = key.lowercased()
+                let node: Node
                 switch type {
                 case 0:
-                    values[normalizedKey] = .object(try parseObject(depth: depth + 1, expectsEnd: true))
+                    node = .object(try parseObject(depth: depth + 1, expectsEnd: true))
                 case 1:
-                    values[normalizedKey] = .scalar(try readNullTerminatedString())
+                    node = .scalar(try readNullTerminatedString())
                 case 2, 4, 6:
-                    values[normalizedKey] = .scalar(String(try readInt32()))
+                    node = .scalar(String(try readInt32()))
                 case 3:
                     let bits = try readUInt32()
-                    values[normalizedKey] = .scalar(String(Float(bitPattern: bits)))
+                    node = .scalar(String(Float(bitPattern: bits)))
                 case 5:
-                    values[normalizedKey] = .scalar(try readWideString())
+                    node = .scalar(try readWideString())
                 case 7:
-                    values[normalizedKey] = .scalar(String(try readUInt64()))
+                    node = .scalar(String(try readUInt64()))
                 case 9:
                     try skipBinaryBlob()
-                    values[normalizedKey] = .opaque
+                    node = .opaque
                 case 10:
-                    values[normalizedKey] = .scalar(String(Int64(bitPattern: try readUInt64())))
+                    node = .scalar(String(Int64(bitPattern: try readUInt64())))
                 default:
                     throw SteamAppInfoParserError.malformedKeyValues
                 }
+                values[normalizedKey] = node
+                orderedKeys.append(key)
             }
             if expectsEnd { throw SteamAppInfoParserError.malformedKeyValues }
-            return values
+            return ObjectNode(values: values, orderedKeys: orderedKeys)
         }
 
         private mutating func readNullTerminatedString() throws -> String {
@@ -517,25 +575,26 @@ enum SteamAppInfoParser {
             guard offset == characters.count else {
                 throw SteamAppInfoParserError.malformedKeyValues
             }
-            return result
+            return result.values
         }
 
         private mutating func parseObject(
             depth: Int,
             expectsClosingBrace: Bool
-        ) throws -> [String: Node] {
+        ) throws -> ObjectNode {
             guard depth <= maximumDepth else {
                 throw SteamAppInfoParserError.malformedKeyValues
             }
 
             var values: [String: Node] = [:]
+            var orderedKeys: [String] = []
             while true {
                 skipWhitespaceAndComments()
                 guard offset < characters.count else {
                     if expectsClosingBrace {
                         throw SteamAppInfoParserError.malformedKeyValues
                     }
-                    return values
+                    return ObjectNode(values: values, orderedKeys: orderedKeys)
                 }
 
                 if characters[offset] == "}" {
@@ -543,7 +602,7 @@ enum SteamAppInfoParser {
                         throw SteamAppInfoParserError.malformedKeyValues
                     }
                     offset += 1
-                    return values
+                    return ObjectNode(values: values, orderedKeys: orderedKeys)
                 }
 
                 guard case .value(let key) = try nextToken() else {
@@ -554,18 +613,21 @@ enum SteamAppInfoParser {
                     throw SteamAppInfoParserError.malformedKeyValues
                 }
 
+                let node: Node
                 switch try nextToken() {
                 case .openBrace:
                     let nested = try parseObject(
                         depth: depth + 1,
                         expectsClosingBrace: true
                     )
-                    values[normalizedKey] = .object(nested)
+                    node = .object(nested)
                 case .value(let value):
-                    values[normalizedKey] = .scalar(value)
+                    node = .scalar(value)
                 case .closeBrace:
                     throw SteamAppInfoParserError.malformedKeyValues
                 }
+                values[normalizedKey] = node
+                orderedKeys.append(key)
             }
         }
 
