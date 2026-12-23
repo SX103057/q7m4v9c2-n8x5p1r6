@@ -196,6 +196,74 @@ enum SteamDepotStorageBudget {
 /// - unzip or parse the returned manifest payload.
 ///
 /// A 401/403 is surfaced as an authorization requirement, not bypassed.
+enum SteamCDNRedirectPolicy: Sendable {
+    case preventHTTPSDowngrade
+    case sameOriginHTTPS
+}
+
+private final class SteamCDNRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    private struct Origin: Equatable {
+        let scheme: String
+        let host: String
+        let port: Int
+    }
+
+    private let initialURL: URL
+    private let policy: SteamCDNRedirectPolicy
+
+    init(initialURL: URL, policy: SteamCDNRedirectPolicy) {
+        self.initialURL = initialURL
+        self.policy = policy
+        super.init()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        guard let destinationURL = request.url else {
+            completionHandler(nil)
+            return
+        }
+        let sourceURL = response.url ?? task.currentRequest?.url ?? initialURL
+        completionHandler(allowsRedirect(from: sourceURL, to: destinationURL) ? request : nil)
+    }
+
+    private func allowsRedirect(from sourceURL: URL, to destinationURL: URL) -> Bool {
+        guard let source = Self.origin(of: sourceURL),
+              let destination = Self.origin(of: destinationURL) else {
+            return false
+        }
+        switch policy {
+        case .preventHTTPSDowngrade:
+            return source.scheme != "https" || destination.scheme == "https"
+        case .sameOriginHTTPS:
+            guard let initial = Self.origin(of: initialURL) else { return false }
+            return initial.scheme == "https" && source == initial && destination == initial
+        }
+    }
+
+    private static func origin(of url: URL) -> Origin? {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              let scheme = components.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = components.host?.lowercased(),
+              !host.isEmpty,
+              components.user == nil,
+              components.password == nil else {
+            return nil
+        }
+        return Origin(
+            scheme: scheme,
+            host: host,
+            port: components.port ?? (scheme == "https" ? 443 : 80)
+        )
+    }
+}
+
 struct SteamContentDirectoryClient {
     private let session: URLSession
     private let directoryURL = URL(string: "https://api.steampowered.com/IContentServerDirectoryService/GetServersForSteamPipe/v1/")!
@@ -262,13 +330,18 @@ struct SteamContentDirectoryClient {
         for request: URLRequest,
         using session: URLSession,
         maximumBytes: Int,
-        tooLarge: (Int) -> LimitError
+        tooLarge: (Int) -> LimitError,
+        redirectPolicy: SteamCDNRedirectPolicy = .preventHTTPSDowngrade
     ) async throws -> (Data, URLResponse) {
         guard maximumBytes > 0 else {
             throw SteamContentDirectoryError.invalidRequest
         }
 
-        let (bytes, response) = try await session.bytes(for: request)
+        guard let initialURL = request.url else {
+            throw SteamContentDirectoryError.invalidRequest
+        }
+        let redirectDelegate = SteamCDNRedirectDelegate(initialURL: initialURL, policy: redirectPolicy)
+        let (bytes, response) = try await session.bytes(for: request, delegate: redirectDelegate)
         let expectedLength = response.expectedContentLength
         if expectedLength > Int64(maximumBytes) {
             let reportedSize = expectedLength > Int64(Int.max) ? Int.max : Int(expectedLength)
@@ -398,7 +471,10 @@ struct SteamContentDirectoryClient {
                         for: Self.manifestRequest(url),
                         using: session,
                         maximumBytes: maximumManifestBytes,
-                        tooLarge: SteamContentDirectoryError.responseTooLarge
+                        tooLarge: SteamContentDirectoryError.responseTooLarge,
+                        redirectPolicy: ((requestCode ?? 0) > 0 || url.query != nil)
+                            ? .sameOriginHTTPS
+                            : .preventHTTPSDowngrade
                     )
                     guard let httpResponse = response as? HTTPURLResponse else {
                         throw SteamContentDirectoryError.invalidResponse
@@ -451,7 +527,8 @@ struct SteamContentDirectoryClient {
                                     for: Self.manifestRequest(authenticatedURL),
                                     using: session,
                                     maximumBytes: maximumManifestBytes,
-                                    tooLarge: SteamContentDirectoryError.responseTooLarge
+                                    tooLarge: SteamContentDirectoryError.responseTooLarge,
+                                    redirectPolicy: .sameOriginHTTPS
                                 )
                                 guard let authenticatedHTTP = authenticatedResponse as? HTTPURLResponse else {
                                     throw SteamContentDirectoryError.invalidResponse
@@ -548,7 +625,10 @@ struct SteamContentDirectoryClient {
                         for: Self.resourceRequest(url),
                         using: session,
                         maximumBytes: maximumChunkBytes,
-                        tooLarge: SteamContentDirectoryError.chunkResponseTooLarge
+                        tooLarge: SteamContentDirectoryError.chunkResponseTooLarge,
+                        redirectPolicy: url.query == nil
+                            ? .preventHTTPSDowngrade
+                            : .sameOriginHTTPS
                     )
                     guard let http = response as? HTTPURLResponse else {
                         throw SteamContentDirectoryError.invalidResponse
@@ -592,7 +672,8 @@ struct SteamContentDirectoryClient {
                                     for: Self.resourceRequest(authenticatedURL),
                                     using: session,
                                     maximumBytes: maximumChunkBytes,
-                                    tooLarge: SteamContentDirectoryError.chunkResponseTooLarge
+                                    tooLarge: SteamContentDirectoryError.chunkResponseTooLarge,
+                                    redirectPolicy: .sameOriginHTTPS
                                 )
                                 guard let authenticatedHTTP = authenticatedResponse as? HTTPURLResponse else {
                                     throw SteamContentDirectoryError.invalidResponse

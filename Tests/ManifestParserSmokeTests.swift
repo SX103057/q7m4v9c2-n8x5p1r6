@@ -79,6 +79,88 @@ private final class SupplyStationMockURLProtocol: URLProtocol {
     }
 }
 
+private struct SteamCDNRedirectMockResponse {
+    let statusCode: Int
+    let headers: [String: String]
+    let body: Data
+}
+
+private final class SteamCDNRedirectMockURLProtocol: URLProtocol {
+    private static let lock = NSLock()
+    private static var responder: ((URLRequest) -> SteamCDNRedirectMockResponse)?
+    private static var requestedURLs: [String] = []
+
+    static func configure(_ nextResponder: @escaping (URLRequest) -> SteamCDNRedirectMockResponse) {
+        lock.lock()
+        responder = nextResponder
+        requestedURLs = []
+        lock.unlock()
+    }
+
+    static func recordedURLs() -> [String] {
+        lock.lock()
+        defer { lock.unlock() }
+        return requestedURLs
+    }
+
+    static func reset() {
+        lock.lock()
+        responder = nil
+        requestedURLs = []
+        lock.unlock()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.lock.lock()
+        let responder = Self.responder
+        if let url = request.url {
+            Self.requestedURLs.append(url.absoluteString)
+        }
+        Self.lock.unlock()
+
+        guard let responder,
+              let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+
+        let stub = responder(request)
+        var headers = stub.headers
+        headers["Content-Length"] = String(stub.body.count)
+        guard let response = HTTPURLResponse(
+            url: url,
+            statusCode: stub.statusCode,
+            httpVersion: "HTTP/1.1",
+            headerFields: headers
+        ) else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badServerResponse))
+            return
+        }
+
+        if (300..<400).contains(stub.statusCode),
+           let location = headers.first(where: {
+               $0.key.caseInsensitiveCompare("Location") == .orderedSame
+           })?.value,
+           let destination = URL(string: location, relativeTo: url)?.absoluteURL {
+            client?.urlProtocol(
+                self,
+                wasRedirectedTo: URLRequest(url: destination),
+                cacheStoragePolicy: .notAllowed
+            )
+            return
+        }
+
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: stub.body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 private final class SupplyStationTestFileManager: FileManager {
     let testDocumentsURL: URL
 
@@ -154,6 +236,7 @@ enum ManifestParserSmokeTests {
         try runSmokeTest("testUnsafePathsAreRejected") { try testUnsafePathsAreRejected() }
         try runSmokeTest("testTruncatedManifestIsRejected") { try testTruncatedManifestIsRejected() }
         try runSmokeTest("testCDNManifestCandidateURLs") { try testCDNManifestCandidateURLs() }
+        try await runAsyncSmokeTest("testSteamCDNRedirectHandling") { try await testSteamCDNRedirectHandling() }
         try runSmokeTest("testCDNDirectoryResponseDecoding") { try testCDNDirectoryResponseDecoding() }
         try runSmokeTest("testCDNAuthQueryPreserved") { try testCDNAuthQueryPreserved() }
         try runSmokeTest("testSteamCMPacketRoundTripAndAnonymousFields") { try testSteamCMPacketRoundTripAndAnonymousFields() }
@@ -199,7 +282,7 @@ enum ManifestParserSmokeTests {
         try runSmokeTest("testManifestZIPRejectsCorruptCRC") { try testManifestZIPRejectsCorruptCRC() }
         try runSmokeTest("testManifestZIPRejectsMultipleEntries") { try testManifestZIPRejectsMultipleEntries() }
 
-        print("Steam depot parsing, AppInfo/PICS fixtures, chunk decoding, disk-backed cancellable writers, download progress, persistent multi-source history, persistent FIFO task selection and removal, localized Workshop descriptions, CDN/CM protocol, Steam browse relevance/sort, recursive Workshop prerequisites with total-deadline bounds, Supply Station catalog, UGC CDN token refresh, end-to-end file assembly and content-version refresh protection, in-flight cancellation, diagnostic redaction, contextual Steam transport errors and ZIP: 88 smoke tests passed")
+        print("Steam depot parsing, AppInfo/PICS fixtures, chunk decoding, disk-backed cancellable writers, download progress, persistent multi-source history, persistent FIFO task selection and removal, localized Workshop descriptions, CDN/CM protocol, Steam browse relevance/sort, recursive Workshop prerequisites with total-deadline bounds, Supply Station catalog, UGC CDN token refresh, end-to-end file assembly and content-version refresh protection, in-flight cancellation, diagnostic redaction, contextual Steam transport errors and ZIP: 89 smoke tests passed")
 
         if CommandLine.arguments.contains("--live-directory-probe") {
             try await runLiveDirectoryProbe()
@@ -6688,6 +6771,109 @@ enum ManifestParserSmokeTests {
             allowedAppIDs: [999]
         )
         precondition(!appLimitedServer.supports(appID: 123))
+    }
+
+    private static func testSteamCDNRedirectHandling() async throws {
+        func assertRedirect(
+            from sourceString: String,
+            to destinationString: String,
+            policy: SteamCDNRedirectPolicy,
+            shouldFollow: Bool
+        ) async throws {
+            let sourceURL = URL(string: sourceString)!
+            let destinationURL = URL(string: destinationString)!
+            let redirectedPayload = Data("redirected".utf8)
+
+            SteamCDNRedirectMockURLProtocol.configure { request in
+                guard let url = request.url else {
+                    return SteamCDNRedirectMockResponse(statusCode: 400, headers: [:], body: Data())
+                }
+                if url.absoluteString == sourceURL.absoluteString {
+                    return SteamCDNRedirectMockResponse(
+                        statusCode: 302,
+                        headers: ["Location": destinationURL.absoluteString],
+                        body: Data()
+                    )
+                }
+                if url.absoluteString == destinationURL.absoluteString {
+                    return SteamCDNRedirectMockResponse(
+                        statusCode: 200,
+                        headers: [:],
+                        body: redirectedPayload
+                    )
+                }
+                return SteamCDNRedirectMockResponse(statusCode: 404, headers: [:], body: Data())
+            }
+
+            let configuration = URLSessionConfiguration.ephemeral
+            configuration.protocolClasses = [SteamCDNRedirectMockURLProtocol.self]
+            let session = URLSession(configuration: configuration)
+            defer {
+                session.invalidateAndCancel()
+                SteamCDNRedirectMockURLProtocol.reset()
+            }
+
+            let (data, response) = try await SteamContentDirectoryClient.boundedResponse(
+                for: URLRequest(url: sourceURL),
+                using: session,
+                maximumBytes: 1_024,
+                tooLarge: { size in SteamContentDirectoryError.responseTooLarge(size) },
+                redirectPolicy: policy
+            )
+            guard let http = response as? HTTPURLResponse else {
+                throw SteamContentDirectoryError.invalidResponse
+            }
+            let destinationWasRequested = SteamCDNRedirectMockURLProtocol.recordedURLs()
+                .contains(destinationURL.absoluteString)
+
+            if shouldFollow {
+                precondition(http.statusCode == 200, "permitted HTTPS redirect did not reach the destination")
+                precondition(data == redirectedPayload, "redirected response body was not returned")
+                precondition(destinationWasRequested, "permitted redirect target was never requested")
+            } else {
+                precondition(http.statusCode == 302, "rejected redirect should leave the original 302 response visible")
+                precondition(!destinationWasRequested, "rejected redirect target was requested")
+            }
+        }
+
+        // Public HTTPS requests may follow a cross-host HTTPS CDN redirect.
+        try await assertRedirect(
+            from: "https://cdn-a.example.invalid/depot/1/chunk/public",
+            to: "https://cdn-b.example.invalid/depot/1/chunk/public",
+            policy: .preventHTTPSDowngrade,
+            shouldFollow: true
+        )
+
+        // An HTTPS request must never follow a redirect that downgrades to HTTP.
+        try await assertRedirect(
+            from: "https://cdn-a.example.invalid/depot/1/chunk/public",
+            to: "http://cdn-b.example.invalid/depot/1/chunk/public",
+            policy: .preventHTTPSDowngrade,
+            shouldFollow: false
+        )
+
+        // Manifest request codes and CDN auth queries must remain on the original HTTPS origin.
+        try await assertRedirect(
+            from: "https://cdn-a.example.invalid/depot/1/manifest/2/5/123?token=fixture",
+            to: "https://cdn-b.example.invalid/depot/1/manifest/2/5/123?token=fixture",
+            policy: .sameOriginHTTPS,
+            shouldFollow: false
+        )
+
+        try await assertRedirect(
+            from: "https://cdn-a.example.invalid/depot/1/manifest/2/5/123?token=fixture",
+            to: "https://cdn-a.example.invalid:443/depot/1/manifest/2/5/123?token=fixture",
+            policy: .sameOriginHTTPS,
+            shouldFollow: true
+        )
+
+        // URL userinfo is never accepted as a redirect destination, even on the same host.
+        try await assertRedirect(
+            from: "https://cdn-a.example.invalid/depot/1/manifest/2/5/123?token=fixture",
+            to: "https://user:pass@cdn-a.example.invalid/depot/1/manifest/2/5/123?token=fixture",
+            policy: .sameOriginHTTPS,
+            shouldFollow: false
+        )
     }
 
     private static func testTruncatedManifestIsRejected() throws {
