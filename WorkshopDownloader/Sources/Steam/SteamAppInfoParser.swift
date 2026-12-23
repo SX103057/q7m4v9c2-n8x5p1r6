@@ -43,8 +43,8 @@ struct SteamAppBetaBranch: Equatable, Sendable {
 struct SteamAppInfoMetadata: Equatable, Sendable {
     let workshopDepotID: UInt32?
     let freeToDownload: Bool?
-    /// Current parser output for manifests nested under the depot pointed to by workshopdepot.
-    /// Do not assume these IDs are the same identifier as a Workshop author's item snapshot.
+    /// Manifest mappings nested under the depot record addressed by workshopdepot, when present.
+    /// Their relationship to Workshop author-snapshot manifest IDs remains unverified.
     let workshopDepotManifests: [SteamAppInfoDepotManifest]
     /// Branch metadata in the original serialized order from appinfo.depots.branches.
     let appBranches: [SteamAppBetaBranch]
@@ -141,9 +141,9 @@ enum SteamAppInfoParser {
                 workshopDepotID = value == 0 ? nil : value
             }
 
-            // AppInfo exposes the current manifest for each real Steam branch at:
-            // depots/<workshopDepotID>/manifests/<branch>/gid.
-            // Never infer this branch name from a Workshop item's game_branch_min/max.
+            // Some AppInfo documents also include a numeric depot record matching workshopdepot.
+            // Preserve its manifest metadata when present, but do not infer app branch order or
+            // equate these IDs with a Workshop item's game_branch_min/max or snapshot manifest ID.
             if let workshopDepotID,
                let workshopDepotNode = depots[String(workshopDepotID)] {
                 guard case .object(let workshopDepotObject) = workshopDepotNode else {
