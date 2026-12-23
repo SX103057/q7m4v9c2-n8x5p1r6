@@ -148,7 +148,7 @@ private final class SteamCDNRedirectMockURLProtocol: URLProtocol {
             client?.urlProtocol(
                 self,
                 wasRedirectedTo: URLRequest(url: destination),
-                cacheStoragePolicy: .notAllowed
+                redirectResponse: response
             )
             return
         }
