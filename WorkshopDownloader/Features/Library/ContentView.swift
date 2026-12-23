@@ -255,7 +255,7 @@ struct ContentView: View {
                                     }
                                     if selection.resolution.unverifiedRangeCount > 0 {
                                         Label(
-                                            "(selection.resolution.unverifiedRangeCount) 个历史快照声明了跨分支兼容范围；当前没有已验证的完整分支顺序，因此只列出明确的范围边界。",
+                                            "\(selection.resolution.unverifiedRangeCount) 个历史快照声明了跨分支兼容范围；当前没有已验证的完整分支顺序，因此只列出明确的范围边界。",
                                             systemImage: "info.circle"
                                         )
                                         .font(.footnote)
