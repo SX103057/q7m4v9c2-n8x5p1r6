@@ -3294,6 +3294,15 @@ enum ManifestParserSmokeTests {
         precondition(unrestricted.candidates.map(\.branch) == ["public", "public-preview", "public-beta"])
         precondition(unrestricted.unverifiedRangeCount == 0)
 
+        // Missing AppInfo must not fabricate a public branch for an author snapshot.
+        let missingBranchMetadata = SteamWorkshopManifestResolver.resolve(
+            itemInfo: parsedItems[0],
+            changeHistory: [],
+            appBranches: []
+        )
+        precondition(missingBranchMetadata.candidates.isEmpty)
+        precondition(missingBranchMetadata.unmatchedSnapshotCount == 1)
+
         let currentDefaultFallback = SteamWorkshopManifestResolver.resolve(
             itemInfo: nil,
             changeHistory: [],

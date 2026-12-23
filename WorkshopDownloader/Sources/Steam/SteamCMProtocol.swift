@@ -528,18 +528,9 @@ enum SteamWorkshopManifestResolver {
         }
 
         let source: SteamWorkshopManifestCandidateSource = usesHistory ? .savedChangeHistory : .authorSnapshot
-        let branchRecords: [SteamAppBetaBranch] = appBranches.isEmpty
-            ? [
-                SteamAppBetaBranch(
-                    name: "public",
-                    buildID: nil,
-                    description: nil,
-                    timeUpdated: nil,
-                    passwordRequired: false,
-                    orderIndex: 0
-                )
-            ]
-            : appBranches
+        // Never invent a public branch when Steam AppInfo is unavailable or omitted it.
+        // The explicit currentManifestID fallback below is kept separate and labelled as such.
+        let branchRecords = appBranches
         let availableBranches = branchRecords
             .filter { $0.passwordRequired != true }
             .sorted { $0.orderIndex < $1.orderIndex }
