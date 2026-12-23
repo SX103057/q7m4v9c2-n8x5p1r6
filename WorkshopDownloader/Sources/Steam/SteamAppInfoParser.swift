@@ -154,8 +154,8 @@ enum SteamAppInfoParser {
                         throw SteamAppInfoParserError.malformedKeyValues
                     }
                     let manifests = manifestsObject.values
-                    for branch in manifestsObject.orderedKeys {
-                        guard let manifestNode = manifests[branch.lowercased()],
+                    for branch in manifests.keys.sorted() {
+                        guard let manifestNode = manifests[branch],
                               case .object(let manifestInfo) = manifestNode else {
                             throw SteamAppInfoParserError.malformedKeyValues
                         }

@@ -2746,8 +2746,8 @@ enum ManifestParserSmokeTests {
                 "workshopdepot" "646571"
                 "646571" {
                     "manifests" {
-                        "public" { "gid" "1234567890123456789" "size" "1024" }
                         "public-beta" { "gid" "1234567890123456790" "size" "2048" }
+                        "public" { "gid" "1234567890123456789" "size" "1024" }
                     }
                 }
             }
