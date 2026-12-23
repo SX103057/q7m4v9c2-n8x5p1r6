@@ -459,11 +459,12 @@ enum SteamWorkshopManifestCandidateSource: String, Equatable, Sendable {
 
 struct SteamWorkshopManifestCandidate: Identifiable, Equatable, Sendable {
     let branch: String
+    /// Raw Steam PICS KeyValues branch index, used only to preserve source order in the UI.
+    let branchOrderIndex: Int
     let manifestID: UInt64
     let source: SteamWorkshopManifestCandidateSource
     let timestampEpochSeconds: UInt64
     /// The game's compatibility range declared with the author snapshot.
-    /// These values are informational and are never used as the Steam authorization branch.
     let compatibilityMinimum: String
     let compatibilityMaximum: String
 
@@ -484,17 +485,21 @@ struct SteamWorkshopManifestCandidate: Identifiable, Equatable, Sendable {
 struct SteamWorkshopManifestResolution: Equatable, Sendable {
     let candidates: [SteamWorkshopManifestCandidate]
     let unmatchedSnapshotCount: Int
+    let unverifiedRangeCount: Int
     let usedChangeHistoryFallback: Bool
 }
 
 enum SteamWorkshopManifestResolver {
-    /// Resolves only snapshots whose manifest ID is currently mapped to a real Steam
-    /// branch in the Workshop depot's AppInfo. game_branch_min/max remain compatibility
-    /// labels and are deliberately not passed to GetManifestRequestCode.
+    /// A Workshop author's manifest ID identifies the Mod payload. game_branch_min/max
+    /// constrain which game branches may use that payload; they are not Depot Manifest IDs.
+    ///
+    /// Without a verified total branch order, only unbounded ranges, exact ranges and
+    /// explicitly named inclusive endpoints are emitted. For a non-exact range we show
+    /// its endpoints but report that intermediate branch compatibility is unverified.
     static func resolve(
         itemInfo: SteamCMPublishedFileItemInfo?,
         changeHistory: [SteamCMPublishedFileChangeSnapshot],
-        depotManifests: [SteamAppInfoDepotManifest],
+        appBranches: [SteamAppBetaBranch],
         currentManifestID: UInt64? = nil
     ) -> SteamWorkshopManifestResolution {
         let authorSnapshots = itemInfo?.authorSnapshots ?? []
@@ -523,42 +528,82 @@ enum SteamWorkshopManifestResolver {
         }
 
         let source: SteamWorkshopManifestCandidateSource = usesHistory ? .savedChangeHistory : .authorSnapshot
+        let branchRecords: [SteamAppBetaBranch] = appBranches.isEmpty
+            ? [
+                SteamAppBetaBranch(
+                    name: "public",
+                    buildID: nil,
+                    description: nil,
+                    timeUpdated: nil,
+                    passwordRequired: false,
+                    orderIndex: 0
+                )
+            ]
+            : appBranches
+        let availableBranches = branchRecords
+            .filter { $0.passwordRequired == false }
+            .sorted { $0.orderIndex < $1.orderIndex }
+
         var candidatesByID: [String: SteamWorkshopManifestCandidate] = [:]
         var unmatchedSnapshotCount = 0
+        var unverifiedRangeCount = 0
 
         for snapshot in sourceSnapshots where snapshot.manifestID > 0 {
-            let matchingBranches = depotManifests
-                .filter { $0.manifestID == snapshot.manifestID }
-                .map(\.branch)
-                .filter { !$0.isEmpty }
-                .sorted()
-            guard !matchingBranches.isEmpty else {
+            let minimum = snapshot.minimum.trimmingCharacters(in: .whitespacesAndNewlines)
+            let maximum = snapshot.maximum.trimmingCharacters(in: .whitespacesAndNewlines)
+            let matchingBranches: [SteamAppBetaBranch]
+
+            if minimum.isEmpty && maximum.isEmpty {
+                // No declared bounds: all explicitly non-password-protected branches apply.
+                matchingBranches = availableBranches
+            } else if !minimum.isEmpty && minimum.caseInsensitiveCompare(maximum) == .orderedSame {
+                // Equal inclusive bounds are an exact branch match and need no ordering.
+                matchingBranches = availableBranches.filter {
+                    $0.name.caseInsensitiveCompare(minimum) == .orderedSame
+                }
+            } else {
+                // Inclusive endpoints can be identified without sorting. Do not guess which
+                // other branches are inside the range until the branch order is independently verified.
+                let bounds = [minimum, maximum].filter { !$0.isEmpty }
+                matchingBranches = availableBranches.filter { branch in
+                    bounds.contains {
+                        branch.name.caseInsensitiveCompare($0) == .orderedSame
+                    }
+                }
+                unverifiedRangeCount += 1
+            }
+
+            if matchingBranches.isEmpty {
                 unmatchedSnapshotCount += 1
-                continue
             }
 
             for branch in matchingBranches {
                 let candidate = SteamWorkshopManifestCandidate(
-                    branch: branch,
+                    branch: branch.name,
+                    branchOrderIndex: branch.orderIndex,
                     manifestID: snapshot.manifestID,
                     source: source,
                     timestampEpochSeconds: snapshot.timestamp,
-                    compatibilityMinimum: snapshot.minimum,
-                    compatibilityMaximum: snapshot.maximum
+                    compatibilityMinimum: minimum,
+                    compatibilityMaximum: maximum
                 )
                 candidatesByID[candidate.id] = candidate
             }
         }
 
-        // Preserve the existing public/hcontent_file route as an explicitly labelled
-        // fallback. It is never presented as an author snapshot or a branch match.
+        // Preserve the current hcontent_file route as an explicitly labelled public fallback.
         if let currentManifestID, currentManifestID > 0 {
             let alreadyResolvedPublic = candidatesByID.values.contains {
-                $0.branch == "public" && $0.manifestID == currentManifestID
+                $0.branch.caseInsensitiveCompare("public") == .orderedSame
+                    && $0.manifestID == currentManifestID
             }
             if !alreadyResolvedPublic {
+                let publicOrder = branchRecords.first {
+                    $0.name.caseInsensitiveCompare("public") == .orderedSame
+                }?.orderIndex ?? 0
                 let fallback = SteamWorkshopManifestCandidate(
                     branch: "public",
+                    branchOrderIndex: publicOrder,
                     manifestID: currentManifestID,
                     source: .currentDefault,
                     timestampEpochSeconds: 0,
@@ -579,6 +624,9 @@ enum SteamWorkshopManifestResolver {
             if left.timestampEpochSeconds != right.timestampEpochSeconds {
                 return left.timestampEpochSeconds > right.timestampEpochSeconds
             }
+            if left.branchOrderIndex != right.branchOrderIndex {
+                return left.branchOrderIndex < right.branchOrderIndex
+            }
             if left.branch != right.branch {
                 return left.branch < right.branch
             }
@@ -587,6 +635,7 @@ enum SteamWorkshopManifestResolver {
         return SteamWorkshopManifestResolution(
             candidates: candidates,
             unmatchedSnapshotCount: unmatchedSnapshotCount,
+            unverifiedRangeCount: unverifiedRangeCount,
             usedChangeHistoryFallback: usesHistory
         )
     }

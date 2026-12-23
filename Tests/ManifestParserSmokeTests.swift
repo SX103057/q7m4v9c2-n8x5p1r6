@@ -3185,8 +3185,8 @@ enum ManifestParserSmokeTests {
 
         let authorManifest: UInt64 = 1_234_567_890_123_456_789
         let authorSnapshot = SteamProtobufMessage.fieldVarint(1, 1_765_000_000)
-            + SteamProtobufMessage.fieldString(2, "v0.5.0")
-            + SteamProtobufMessage.fieldString(3, "v0.8.0")
+            + SteamProtobufMessage.fieldString(2, "public")
+            + SteamProtobufMessage.fieldString(3, "public-beta")
             + SteamProtobufMessage.fieldFixed64(4, authorManifest)
         let itemInfo = SteamProtobufMessage.fieldFixed64(1, publishedFileID)
             + SteamProtobufMessage.fieldVarint(2, 1_765_000_100)
@@ -3201,8 +3201,8 @@ enum ManifestParserSmokeTests {
         precondition(parsedItems[0].revision == 6)
         precondition(parsedItems[0].authorSnapshots.count == 1)
         precondition(parsedItems[0].authorSnapshots[0].manifestID == authorManifest)
-        precondition(parsedItems[0].authorSnapshots[0].gameBranchMinimum == "v0.5.0")
-        precondition(parsedItems[0].authorSnapshots[0].gameBranchMaximum == "v0.8.0")
+        precondition(parsedItems[0].authorSnapshots[0].gameBranchMinimum == "public")
+        precondition(parsedItems[0].authorSnapshots[0].gameBranchMaximum == "public-beta")
 
         let savedHistoryManifest: UInt64 = 1_234_567_890_123_456_790
         let savedHistory = SteamProtobufMessage.fieldVarint(1, 1_764_999_000)
@@ -3221,44 +3221,81 @@ enum ManifestParserSmokeTests {
         precondition(parsedHistory[1].savedSnapshot == true)
         precondition(parsedHistory[1].manifestID == savedHistoryManifest)
 
+        let appBranches = [
+            SteamAppBetaBranch(name: "public", buildID: "100", description: nil, timeUpdated: nil, passwordRequired: false, orderIndex: 0),
+            SteamAppBetaBranch(name: "public-preview", buildID: "200", description: nil, timeUpdated: nil, passwordRequired: false, orderIndex: 1),
+            SteamAppBetaBranch(name: "public-beta", buildID: "300", description: nil, timeUpdated: nil, passwordRequired: false, orderIndex: 2),
+            SteamAppBetaBranch(name: "private-preview", buildID: "400", description: nil, timeUpdated: nil, passwordRequired: true, orderIndex: 3)
+        ]
         let resolution = SteamWorkshopManifestResolver.resolve(
             itemInfo: parsedItems[0],
             changeHistory: parsedHistory,
-            depotManifests: [
-                SteamAppInfoDepotManifest(branch: "public", manifestID: authorManifest),
-                SteamAppInfoDepotManifest(branch: "public-beta", manifestID: authorManifest),
-                SteamAppInfoDepotManifest(branch: "experimental", manifestID: savedHistoryManifest)
-            ]
+            appBranches: appBranches
         )
         precondition(!resolution.usedChangeHistoryFallback)
         precondition(resolution.unmatchedSnapshotCount == 0)
+        precondition(resolution.unverifiedRangeCount == 1)
         precondition(resolution.candidates.map(\.branch) == ["public", "public-beta"])
         precondition(resolution.candidates.allSatisfy { $0.manifestID == authorManifest })
-        precondition(resolution.candidates[0].compatibilityRangeLabel == "v0.5.0 – v0.8.0")
+        precondition(resolution.candidates.map(\.branchOrderIndex) == [0, 2])
+        precondition(resolution.candidates[0].compatibilityRangeLabel == "public – public-beta")
 
+        let historyFixture = SteamCMPublishedFileChangeSnapshot(
+            timestampEpochSeconds: 1_764_999_000,
+            savedSnapshot: true,
+            gameBranchMinimum: "experimental",
+            gameBranchMaximum: "experimental",
+            manifestID: savedHistoryManifest
+        )
         let historyFallback = SteamWorkshopManifestResolver.resolve(
             itemInfo: nil,
-            changeHistory: parsedHistory,
-            depotManifests: [
-                SteamAppInfoDepotManifest(branch: "experimental", manifestID: savedHistoryManifest)
+            changeHistory: [historyFixture],
+            appBranches: [
+                SteamAppBetaBranch(name: "experimental", buildID: "500", description: nil, timeUpdated: nil, passwordRequired: false, orderIndex: 0)
             ]
         )
         precondition(historyFallback.usedChangeHistoryFallback)
         precondition(historyFallback.candidates.count == 1)
         precondition(historyFallback.candidates[0].branch == "experimental")
+        precondition(historyFallback.candidates[0].manifestID == savedHistoryManifest)
 
         let unmatched = SteamWorkshopManifestResolver.resolve(
             itemInfo: parsedItems[0],
             changeHistory: [],
-            depotManifests: []
+            appBranches: [
+                SteamAppBetaBranch(name: "stable", buildID: "1", description: nil, timeUpdated: nil, passwordRequired: false, orderIndex: 0)
+            ]
         )
         precondition(unmatched.candidates.isEmpty)
         precondition(unmatched.unmatchedSnapshotCount == 1)
+        precondition(unmatched.unverifiedRangeCount == 1)
+
+        let unrestrictedItem = SteamCMPublishedFileItemInfo(
+            publishedFileID: publishedFileID,
+            timeUpdatedEpochSeconds: 1_765_000_100,
+            manifestID: 1_111_111_111,
+            revision: 6,
+            authorSnapshots: [
+                SteamCMPublishedFileAuthorSnapshot(
+                    timestampEpochSeconds: 1_765_000_000,
+                    gameBranchMinimum: "",
+                    gameBranchMaximum: "",
+                    manifestID: authorManifest
+                )
+            ]
+        )
+        let unrestricted = SteamWorkshopManifestResolver.resolve(
+            itemInfo: unrestrictedItem,
+            changeHistory: [],
+            appBranches: appBranches
+        )
+        precondition(unrestricted.candidates.map(\.branch) == ["public", "public-preview", "public-beta"])
+        precondition(unrestricted.unverifiedRangeCount == 0)
 
         let currentDefaultFallback = SteamWorkshopManifestResolver.resolve(
             itemInfo: nil,
             changeHistory: [],
-            depotManifests: [],
+            appBranches: [],
             currentManifestID: 1_765_001_000
         )
         precondition(currentDefaultFallback.candidates.count == 1)
@@ -5472,7 +5509,7 @@ enum ManifestParserSmokeTests {
                         let resolution = SteamWorkshopManifestResolver.resolve(
                             itemInfo: itemInfo,
                             changeHistory: changeHistory,
-                            depotManifests: depotMetadata?.workshopDepotManifests ?? [],
+                            appBranches: depotMetadata?.appBranches ?? [],
                             currentManifestID: manifestID
                         )
                         let candidateSummary = resolution.candidates.map {
@@ -5483,7 +5520,9 @@ enum ManifestParserSmokeTests {
                                 "authorSnapshots=\(itemInfo?.authorSnapshots.count ?? 0), " +
                                 "savedHistory=\(changeHistory.filter(\.savedSnapshot).count), " +
                                 "depotBranchManifests=\(depotMetadata?.workshopDepotManifests.count ?? 0), " +
+                                "appBranches=\(depotMetadata?.appBranches.count ?? 0), " +
                                 "unmatchedSnapshots=\(resolution.unmatchedSnapshotCount), " +
+                                "unverifiedRanges=\(resolution.unverifiedRangeCount), " +
                                 "authorSnapshotError=\(authorSnapshotError == nil ? "none" : "present"), " +
                                 "changeHistoryError=\(changeHistoryError == nil ? "none" : "present"), " +
                                 "candidates=[\(candidateSummary)]."

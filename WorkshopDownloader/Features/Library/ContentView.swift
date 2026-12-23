@@ -236,7 +236,7 @@ struct ContentView: View {
                         NavigationStack {
                             ScrollView {
                                 VStack(alignment: .leading, spacing: 14) {
-                                    Text("根据 Steam 作者快照、保存的更新历史和当前 Workshop Depot 的真实 Manifest 对照结果列出候选版本。")
+                                    Text("根据 Steam 作者快照声明的游戏分支兼容范围列出候选版本；Mod Manifest ID 与游戏 Depot Manifest 分开处理。")
                                         .font(.footnote)
                                         .foregroundStyle(.secondary)
 
@@ -247,7 +247,15 @@ struct ContentView: View {
                                     }
                                     if selection.resolution.unmatchedSnapshotCount > 0 {
                                         Label(
-                                            "\(selection.resolution.unmatchedSnapshotCount) 个历史快照未能匹配当前 Depot 分支，已排除。",
+                                            "\(selection.resolution.unmatchedSnapshotCount) 个历史快照的明确分支范围未能匹配当前可用分支，已排除。",
+                                            systemImage: "info.circle"
+                                        )
+                                        .font(.footnote)
+                                        .foregroundStyle(.secondary)
+                                    }
+                                    if selection.resolution.unverifiedRangeCount > 0 {
+                                        Label(
+                                            "(selection.resolution.unverifiedRangeCount) 个历史快照声明了跨分支兼容范围；当前没有已验证的完整分支顺序，因此只列出明确的范围边界。",
                                             systemImage: "info.circle"
                                         )
                                         .font(.footnote)
@@ -3503,18 +3511,18 @@ struct ContentView: View {
             }
         }
 
-        var depotManifests: [SteamAppInfoDepotManifest] = []
+        var appBranches: [SteamAppBetaBranch] = []
         do {
             let metadata = try await steamCMClient.requestWorkshopDepotMetadata(appID: consumerAppID)
-            depotManifests = metadata.workshopDepotManifests
+            appBranches = metadata.appBranches
         } catch {
-            warnings.append("Steam Depot 分支清单查询失败：\(error.localizedDescription)")
+            warnings.append("Steam 游戏分支列表查询失败：\(error.localizedDescription)")
         }
 
         let resolution = SteamWorkshopManifestResolver.resolve(
             itemInfo: itemInfo,
             changeHistory: changeHistory,
-            depotManifests: depotManifests,
+            appBranches: appBranches,
             currentManifestID: item.manifestID
         )
         guard !resolution.candidates.isEmpty else {
@@ -3530,7 +3538,7 @@ struct ContentView: View {
             warning: warnings.isEmpty ? nil : warnings.joined(separator: "；")
         )
         SteamDiagnosticLog.shared.append(
-            "Workshop version resolution: appID=\(item.appID), PublishedFileID=\(publishedFileID), candidates=\(resolution.candidates.count), unmatchedSnapshots=\(resolution.unmatchedSnapshotCount), source=\(resolution.usedChangeHistoryFallback ? "change_history" : "author_snapshot"), depotManifestCount=\(depotManifests.count)."
+            "Workshop version resolution: appID=\(item.appID), PublishedFileID=\(publishedFileID), candidates=\(resolution.candidates.count), unmatchedSnapshots=\(resolution.unmatchedSnapshotCount), unverifiedRanges=\(resolution.unverifiedRangeCount), source=\(resolution.usedChangeHistoryFallback ? "change_history" : "author_snapshot"), appBranchCount=\(appBranches.count)."
         )
     }
 
