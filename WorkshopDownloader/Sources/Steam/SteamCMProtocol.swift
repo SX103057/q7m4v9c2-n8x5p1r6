@@ -541,7 +541,7 @@ enum SteamWorkshopManifestResolver {
             ]
             : appBranches
         let availableBranches = branchRecords
-            .filter { $0.passwordRequired == false }
+            .filter { $0.passwordRequired != true }
             .sorted { $0.orderIndex < $1.orderIndex }
 
         var candidatesByID: [String: SteamWorkshopManifestCandidate] = [:]

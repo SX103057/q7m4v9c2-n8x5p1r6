@@ -115,11 +115,14 @@ enum SteamAppInfoParser {
                         guard case .scalar(let value)? = branchInfo.values[key] else { return nil }
                         return value
                     }
+                    // Steam commonly omits pwdrequired for ordinary public branches.
+                    // Treat absence as false, but reject an unrecognized explicit value.
                     let passwordRequired: Bool?
-                    switch stringValue("pwdrequired")?.lowercased() {
+                    switch stringValue("pwdrequired")?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+                    case nil: passwordRequired = nil
                     case "1", "true": passwordRequired = true
                     case "0", "false": passwordRequired = false
-                    default: passwordRequired = nil
+                    default: throw SteamAppInfoParserError.malformedKeyValues
                     }
                     appBranches.append(
                         SteamAppBetaBranch(

@@ -2739,7 +2739,7 @@ enum ManifestParserSmokeTests {
         "appinfo" {
             "depots" {
                 "branches" {
-                    "public" { "buildid" "100" "description" "Default" "timeupdated" "1700000000" "pwdrequired" "0" }
+                    "public" { "buildid" "100" "description" "Default" "timeupdated" "1700000000" }
                     "z-preview" { "buildid" "300" "description" "Preview" "timeupdated" "1700000300" "pwdrequired" "0" }
                     "a-legacy" { "buildid" "50" "description" "Legacy" "timeupdated" "1699999900" "pwdrequired" "1" }
                 }
@@ -2767,7 +2767,8 @@ enum ManifestParserSmokeTests {
         precondition(branchMetadata.appBranches[0].buildID == "100")
         precondition(branchMetadata.appBranches[0].description == "Default")
         precondition(branchMetadata.appBranches[0].timeUpdated == 1_700_000_000)
-        precondition(branchMetadata.appBranches[0].passwordRequired == false)
+        precondition(branchMetadata.appBranches[0].passwordRequired == nil)
+        precondition(branchMetadata.appBranches[1].passwordRequired == false)
         precondition(branchMetadata.appBranches[2].passwordRequired == true)
 
         // Steam CM PICS AppInfo/PackageInfo buffers use binary KeyValues, whose
@@ -2858,7 +2859,7 @@ enum ManifestParserSmokeTests {
         appendBinaryObjectStart("branches", to: &binaryAppInfo)
         appendBinaryObjectStart("public", to: &binaryAppInfo)
         appendBinaryString("buildid", "100", to: &binaryAppInfo)
-        appendBinaryString("pwdrequired", "0", to: &binaryAppInfo)
+        // Public branch deliberately omits pwdrequired; Steam defaults it to no password.
         appendBinaryObjectEnd(to: &binaryAppInfo)
         appendBinaryObjectStart("z-preview", to: &binaryAppInfo)
         appendBinaryString("buildid", "300", to: &binaryAppInfo)
@@ -2873,6 +2874,7 @@ enum ManifestParserSmokeTests {
         precondition(binaryMetadata.workshopDepotID == 646571)
         precondition(binaryMetadata.appBranches.map(\.name) == ["public", "z-preview"])
         precondition(binaryMetadata.appBranches.map(\.orderIndex) == [0, 1])
+        precondition(binaryMetadata.appBranches[0].passwordRequired == nil)
         precondition(binaryMetadata.appBranches[1].buildID == "300")
         precondition(binaryMetadata.appBranches[1].passwordRequired == false)
 
@@ -3223,7 +3225,7 @@ enum ManifestParserSmokeTests {
 
         let appBranches = [
             SteamAppBetaBranch(name: "public", buildID: "100", description: nil, timeUpdated: nil, passwordRequired: false, orderIndex: 0),
-            SteamAppBetaBranch(name: "public-preview", buildID: "200", description: nil, timeUpdated: nil, passwordRequired: false, orderIndex: 1),
+            SteamAppBetaBranch(name: "public-preview", buildID: "200", description: nil, timeUpdated: nil, passwordRequired: nil, orderIndex: 1),
             SteamAppBetaBranch(name: "public-beta", buildID: "300", description: nil, timeUpdated: nil, passwordRequired: false, orderIndex: 2),
             SteamAppBetaBranch(name: "private-preview", buildID: "400", description: nil, timeUpdated: nil, passwordRequired: true, orderIndex: 3)
         ]
