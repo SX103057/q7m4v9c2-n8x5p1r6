@@ -4951,6 +4951,38 @@ enum ManifestParserSmokeTests {
             let cmClient = SteamCMAnonymousClient { message in
                 print("LIVE CM: \(message)")
             }
+            // Cross-check Web API hcontent_file against Steam CM GetItemInfo before
+            // interpreting any manifest authorization result.
+            do {
+                if let itemInfo = try await cmClient.requestWorkshopAuthorSnapshots(
+                    appID: consumerAppID,
+                    publishedFileID: UInt64(publishedFileID) ?? 0
+                ) {
+                    let detailUpdated = UInt64(max(0, integerValue(item["time_updated"]) ?? 0))
+                    let manifestRelation: String
+                    if itemInfo.manifestID == 0 {
+                        manifestRelation = "cm-missing"
+                    } else {
+                        manifestRelation = itemInfo.manifestID == manifestID ? "match" : "mismatch"
+                    }
+                    let timestampRelation: String
+                    if detailUpdated == 0 {
+                        timestampRelation = "details-missing"
+                    } else {
+                        timestampRelation = itemInfo.timeUpdatedEpochSeconds == detailUpdated ? "match" : "mismatch"
+                    }
+                    print(
+                        "LIVE WORKSHOP current revision cross-check: PublishedFileID=\(publishedFileID), " +
+                            "hcontentVsCMManifest=\(manifestRelation), " +
+                            "detailsVsCMUpdatedAt=\(timestampRelation), " +
+                            "authorSnapshots=\(itemInfo.authorSnapshots.count)."
+                    )
+                } else {
+                    print("LIVE WORKSHOP current revision cross-check: PublishedFileID=\(publishedFileID), CMItemInfo=missing.")
+                }
+            } catch {
+                print("LIVE WORKSHOP current revision cross-check unavailable: PublishedFileID=\(publishedFileID), error=\(error.localizedDescription)")
+            }
             do {
                 let requestCode = try await cmClient.requestManifestRequestCode(
                     appID: consumerAppID,
@@ -5491,7 +5523,7 @@ enum ManifestParserSmokeTests {
                     )
                 }
 
-                if versionProbeCount < 2 {
+                if ["3850021476", "3849998962"].contains(publishedFileID), versionProbeCount < 2 {
                     versionProbeCount += 1
                     do {
                         let numericPublishedFileID = UInt64(publishedFileID) ?? 0
@@ -5517,6 +5549,19 @@ enum ManifestParserSmokeTests {
                             }
                         }
                         let depotMetadata = depotMetadataByAppID[consumerAppID]
+                        let detailsUpdated = UInt64(max(0, integerValue(item["time_updated"]) ?? 0))
+                        let hcontentVsCMManifest: String
+                        if let itemInfo, itemInfo.manifestID > 0 {
+                            hcontentVsCMManifest = itemInfo.manifestID == manifestID ? "match" : "mismatch"
+                        } else {
+                            hcontentVsCMManifest = itemInfo == nil ? "cm-iteminfo-unavailable" : "cm-manifest-missing"
+                        }
+                        let detailsVsCMUpdatedAt: String
+                        if let itemInfo, detailsUpdated > 0 {
+                            detailsVsCMUpdatedAt = itemInfo.timeUpdatedEpochSeconds == detailsUpdated ? "match" : "mismatch"
+                        } else {
+                            detailsVsCMUpdatedAt = "timestamp-missing"
+                        }
                         let resolution = SteamWorkshopManifestResolver.resolve(
                             itemInfo: itemInfo,
                             changeHistory: changeHistory,
@@ -5532,6 +5577,8 @@ enum ManifestParserSmokeTests {
                                 "savedHistory=\(changeHistory.filter(\.savedSnapshot).count), " +
                                 "depotBranchManifests=\(depotMetadata?.workshopDepotManifests.count ?? 0), " +
                                 "appBranches=\(depotMetadata?.appBranches.count ?? 0), " +
+                                "hcontentVsCMManifest=\(hcontentVsCMManifest), " +
+                                "detailsVsCMUpdatedAt=\(detailsVsCMUpdatedAt), " +
                                 "unmatchedSnapshots=\(resolution.unmatchedSnapshotCount), " +
                                 "unverifiedRanges=\(resolution.unverifiedRangeCount), " +
                                 "authorSnapshotError=\(authorSnapshotError == nil ? "none" : "present"), " +
