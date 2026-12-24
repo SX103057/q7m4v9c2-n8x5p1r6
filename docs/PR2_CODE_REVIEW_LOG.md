@@ -723,3 +723,65 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - ZIP 生成本身有路径、大小、CRC32 和写入失败清理保护；注册表按历史 UUID 隔离，未发现导出内容或分享目标互相串项。
 - 新增风险在历史删除 journal 的同会话刷新恢复路径：HistoryStore 正确完成删除后，ContentView 没有同步协调任务 ledger 和 ZIP registry/临时文件。
 - 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
+
+
+## 2026-12-25 续审批次（十五）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：52aea212c1d3d3d7fa267338d2c4f1d4e9086a6a；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / open / Unmerged，GitHub 返回 mergeable=true。
+- 对照最后一次应用代码测试基线 `0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9`，写入前分支领先 15 个提交、落后 0 个提交；此前差异只有本审查日志文件，应用源码未变化。
+- 本批检查 DownloadHistoryStore 与 DownloadTaskStore 的默认容量、加载/写入边界、终态任务回收、历史文件删除策略、前置图最大节点数和批量入队过程，并核对相关 Smoke Tests。仅追加本日志，不修改应用源码。
+
+### 容量与文件保留核查：未发现历史上限导致自动删文件
+
+- DownloadHistoryStore 默认最多 100 条新历史记录，存储文件默认上限 1 MiB（构造器允许的绝对上限为 4 MiB）；load() 最多接受 500 条并保留所有已有条目，不因当前配置的 maximumEntries 较低而隐藏旧记录。
+- 历史已达容量时，ensureCanRecord() 会在网络传输前拒绝新任务；record() 写入时还会再次检查容量。不会为了腾空间自动淘汰旧历史，也不会静默删除其文件。用户必须在历史界面明确删除某条记录，而删除语义是删除该记录跟踪的本地文件与历史行。
+- DownloadTaskStore 默认最多 100 条任务记录（最大可配置 500），账本默认上限 1 MiB、绝对上限 4 MiB。达到容量时只选择失败、取消、中断任务，以及没有历史写入警告的已完成任务记录进行淘汰；排队中、执行中和带历史写入警告的已完成任务不会被自动淘汰。
+- 任务记录淘汰只影响状态账本，不会删除 DownloadHistoryStore 的历史行或下载文件。此前审查已单独记录：任务终态记录被回收后，前置计划 UI 可能失去父任务终态状态；本轮不重复该发现。
+- 本轮未发现历史容量策略或任务账本普通淘汰逻辑会自动删除用户下载文件。历史容量达到上限时阻止新下载属于明确的容量策略，相关测试已经覆盖。
+
+### 新增发现
+
+#### P3 — 依赖图允许 100 个前置，但任务队列最多 100 条且没有为父 Mod 预留名额
+
+- WorkshopPrerequisiteGraphExpander 的 maximumItems 默认值为 100；ContentView 调用时也明确传入 maximumItems: 100。该数量只统计依赖图中的前置条目，不包括当前父 Mod。
+- DownloadTaskStore 在生产默认配置下 maximumEntries 为 100。queueMissingPrerequisitesAndCurrent() 会先遍历 latestResolution.missingItems，将每个缺失前置逐一加入任务账本，之后才执行 enqueuePreparedDownload(prompt.parent) 加入父 Mod。
+- 每次 enqueuePreparedDownload() 最终调用 enqueueDownloadTask()；第一个任务入队后会启动 MainActor 队列 worker。但当前批量入队循环本身没有 await，worker 只能在该同步入队阶段让出 MainActor 后开始执行。因此，在 100 个前置均缺失、均尚未排队/下载，且任务账本没有可额外利用的空位时，循环可以先加入 100 条 queued 前置任务；随后父 Mod 成为第 101 条记录。
+- DownloadTaskStore.enqueue() 达到上限时只能回收失败/取消/中断或符合条件的已完成记录。此时本批刚入队的 100 条前置仍是 queued，不能回收；于是父 Mod 入队会返回 capacityReached。外层捕获 queueWriteFailed，显示“当前 Mod 尚未加入队列”，但此前已加入的前置任务仍会继续排队执行。
+- 定级 P3：这是前置图和任务账本容量边界不一致导致的部分入队。不会静默丢失前置任务或文件；但用户选择“下载缺失前置并继续下载当前 Mod”后，可能出现前置任务全部进入队列、父 Mod 却没有加入队列的情况，整个流程无法按承诺自动完成。用户需要等前置完成后再次检查/加入父 Mod。
+- 本轮为静态路径核对，未实机复现；该边界依赖于最大规模的 100 个缺失前置，并非普通小型依赖图的常见路径。
+- 建议：限制“本次可入队的缺失前置数量”为 taskStore 可用容量减去父 Mod 预留名额；或把任务账本上限提高到至少 maximumItems + 1 并处理既有队列占用；更稳妥的是先计算整个批次所需名额并原子预留，确保父任务能与前置批次一起被接受。若容量不足，应在开始入队前提示并分批执行，而不是入队到最后才失败。
+
+### 测试覆盖核对
+
+- testDownloadHistoryStore 覆盖历史容量达到上限后拒绝新写入、保留旧历史和旧文件；也覆盖以较低 maximumEntries 重新读取时不会隐藏已有记录。
+- testDownloadTaskStore 覆盖任务账本容量、活动任务不被回收、带历史写入警告的已完成任务不会被回收，以及终态任务可在满足条件时释放名额。
+- testWorkshopPrerequisiteGraphExpansion 覆盖依赖顺序、重复/环路消除、并发请求和层级边界；但未构造恰好 100 个缺失前置并走 ContentView 批量入队的情况。
+- 现有测试分别覆盖各存储/解析器，不覆盖“最大前置图 + 任务账本容量 + 父任务最后入队”的跨组件集成路径。工程没有 XCTest/UI 自动化目标；本轮为静态审查，未执行设备测试。
+
+### 既有问题状态
+
+- P2：下载历史容量策略会阻止新任务；需要产品层面明确文件保留/删除意图。实现当前不会自动淘汰历史或下载文件，仍待整体产品决策。
+- P2：Steam Depot 多文件发布无法保证进程崩溃/断电时整目录原子提交，仍未修复。
+- P2：下载管线缺少覆盖整项任务的统一绝对 deadline，仍未修复。
+- P2：启动恢复在恢复成功前设置 didRestoreTaskState，历史读取错误可能导致误标 interrupted 且同一页面生命周期不再自动重试，仍未修复。
+- P2：Supply Station UGC per-task redirect policy 未显式传入 same-origin 策略，仍未修复。
+- P2：Depot Key CM 目录失败缺少备用回退、上层吞并拒绝错误，仍未修复。
+- P2：公开 SteamPipe 在 HTTPS 失败后回退 HTTP 的内容真实性风险，仍待产品决策。
+- P2：Steam 二维码登录失败后重试使用未受 sheet 生命周期管理的 Task，关闭页面后可能继续轮询并异步写入账号会话，仍未修复。
+- P3：前置流程卡片可能因终态任务记录被回收而永久显示等待，仍未修复。
+- P3：前置计划对“本地已存在”的判断是静态快照；历史/文件删除后计划状态不刷新，仍未修复。
+- P3：计划达到 10 项后无条件淘汰最早快照；尚未完成的活动流程可能失去分组追踪，仍未修复。
+- P3：历史删除 journal 经历史刷新恢复时，没有同步协调 completed 任务记录和导出 ZIP，仍未修复。
+- 本轮新增 1 项 P3：依赖图最大 100 个前置与任务账本默认 100 条记录不匹配；最坏情况下前置全部入队后父 Mod 入队失败。
+- P3：Steam Web API 详情 fallback 未核对返回 PublishedFileID，仍未修复。
+- P3：Manifest Signature section 缺失 / 重复未校验，仍未修复。
+- P3：CM uint32 字段使用 truncating conversion，仍未修复。
+- P3：VBKV CRC32 未验证，仍未修复。
+
+### 本批结论
+
+- 历史容量阻止新增下载而不自动删除旧索引/文件；任务账本只淘汰符合规则的终态任务记录，没有发现自动删除关联下载文件的路径。
+- 新增风险是最大前置图可消耗完任务账本的全部 100 个名额，导致父 Mod 无法入队；这是容量协调缺口，不是数据损坏或文件删除。
+- 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
