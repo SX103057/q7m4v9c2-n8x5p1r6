@@ -569,3 +569,49 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 新增 QR 登录重试任务生命周期问题；确认其可能越过登录页取消动作并在稍后变更账号会话状态。
 - 未发现根 Tab 页面切换导致下载 worker 重复执行；当前产品也未配置后台持续下载能力，本轮将其记录为明确实现边界，而非未经承诺的功能故障。
 - 本批仅追加审查日志；PR #2 保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限与可见性均未修改。
+
+
+## 2026-12-25 续审批次（十二）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：490fd7bbfe38a89b94a44ab8e1e5ad47a059c111；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged，GitHub 返回 mergeable=true。
+- 相对最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，写入前 12 个后续提交只更改 docs/PR2_CODE_REVIEW_LOG.md（571 行新增、0 行删除）；应用源码没有新提交。
+- 本批只读检查 ContentView 的前置计划创建/恢复/删除/状态展示、DownloadPrerequisiteResolver、DownloadHistoryStore 的历史删除事务、PrerequisiteDownloadPlanStore 及对应 Smoke Tests。仅追加本日志，不修改应用源码。
+
+### 新增发现
+
+#### P3 — 前置计划把“本地已存在”保存为静态快照，删除文件后仍显示可用
+
+- 创建前置下载计划时，ContentView 根据 DownloadPrerequisiteResolver 的当次结果计算 locallyAvailableIDs，并把该集合写入 PersistedPrerequisiteDownloadPlan；计划在应用重启后会原样恢复。
+- DownloadPrerequisiteDownloadPlanView.rowStatus() 先检查 locallyAvailableIDs。命中后直接显示“此前已下载，文件存在”，不再检查当前下载历史记录或文件路径。
+- 但用户可以在下载历史页执行“删除文件和记录”。deleteDownloadHistory() 调用 DownloadHistoryStore.remove() 删除该历史项跟踪的文件、更新 downloadHistory，并调用 reconcileCompletedTasksWithHistory()；该路径没有重新计算或更新已有计划的 locallyAvailableIDs，也没有同步修改 prerequisite-download-plans.json。
+- 应用重启时 loadApplicationState() 分别恢复历史、任务和前置计划；恢复计划后也没有用当前文件系统状态重新核实 locallyAvailableIDs。文件若在应用关闭期间被删除，已保存计划仍会报告文件存在。
+- 因此，计划创建后若用户删除了此前可用的前置文件，或文件在应用关闭期间丢失，流程卡片可能继续显示“此前已下载，文件存在”。若该前置原先因此没有进入本次队列，而删除发生在父 Mod 执行前，当前计划也不会自动把它补入队列。
+- 定级 P3：属于前置流程状态过期，可能误导用户判断依赖是否仍然可用；不是已观察到的用户事故，也不证明下载文件会被自动恢复或自动删除。用户重新发起前置检查时，resolver 会重新检查历史路径，因此新检查结果可以纠正状态。
+- 建议：在历史删除成功和计划恢复时重新核对每个 locallyAvailableIDs 对应的历史记录及全部文件路径；若已不存在，将该项从“本地可用”改为缺失/未核实，并让用户明确选择是否重新排入队列。若不准备维持实时状态，则将文案改为“创建计划时曾在本地”，避免声称文件当前仍存在。
+
+### 测试覆盖核对
+
+- testDownloadPrerequisiteResolver 覆盖了历史记录仍存在但文件已被删除时，重新执行 resolver 会把该项判为 missing；说明 resolver 本身具有重新验证能力。
+- testPrerequisiteDownloadPlanStore 覆盖计划快照的读写、字段约束、记录数量、重复 ID、互斥状态、敏感 URL 文本及文件大小；但没有覆盖“已有计划创建后删除历史/文件，再恢复计划并更新 UI 状态”的跨 store 集成路径。
+- 当前工程仅有命令行 Smoke Tests，没有 XCTest / UI 自动化测试目标；本轮未执行设备测试。因此新发现是静态代码路径确认，不报告为实机复现。
+
+### 既有问题状态
+
+- P2：启动恢复在恢复成功前设置 didRestoreTaskState，历史读取错误可能导致误标 interrupted 且同一页面生命周期不再自动重试，仍未修复。
+- P2：Supply Station UGC per-task redirect policy 未显式传入 same-origin 策略，仍未修复。
+- P2：Depot Key CM 目录失败缺少备用回退、上层吞并拒绝错误，仍未修复。
+- P2：公开 SteamPipe 在 HTTPS 失败后回退 HTTP 的内容真实性风险，仍待产品决策。
+- P2：Steam 二维码登录失败后重试使用未受 sheet 生命周期管理的 Task，关闭页面后可能继续轮询并异步写入账号会话，仍未修复。
+- 本轮新增 1 项 P3：前置计划对“本地已存在”的判断是静态快照；历史/文件删除后计划状态不刷新。
+- P3：Steam Web API 详情 fallback 未核对返回 PublishedFileID，仍未修复。
+- P3：Manifest Signature section 缺失 / 重复未校验，仍未修复。
+- P3：CM uint32 字段使用 truncating conversion，仍未修复。
+- P3：VBKV CRC32 未验证，仍未修复。
+
+### 本批结论
+
+- 前置计划存储的数据结构和独立校验总体完整；新增问题集中在计划快照与下载历史/实际文件生命周期脱节。
+- 未发现前置计划存储会保存 URL、token 或凭证；任务队列仍由 DownloadTaskStore 独立负责。
+- 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
