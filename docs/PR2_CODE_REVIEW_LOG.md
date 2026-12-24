@@ -1606,3 +1606,53 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 当前 Manifest ZIP 解包器具有单条目约束、压缩/解压大小上限、central/local 文件名与压缩方法一致性、数据范围边界、精确 DEFLATE 输入/输出长度及 CRC32 校验；没有发现 ZIP 条目路径被用于磁盘写入的路径穿越面。
 - 测试仍偏基础，建议后续补充 local/central 元数据不一致、边界截断、超限与 ZIP 特殊记录 fixture；这属于覆盖补强建议，不把未证实的风险登记成缺陷。
 - 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
+
+
+## 2026-12-25 续审批次（三十五）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：`ccc84852ea025e2558b6bfaac497d7a9b45260b8`；base/main：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。写入前 PR 为 Draft / Open / Unmerged，GitHub 返回 mergeable=true。
+- 对照最后一次应用代码测试基线 `0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9`，写入前分支领先 35 个提交、落后 0 个提交；差异仍只有审查日志，应用源码未变化。
+- 本批只读检查 `SteamDepotManifestParser` / `ProtobufReader` 的 tag、varint、重复/未知字段、嵌套长度和条目数量边界，并追踪 `SteamContentDirectoryClient.persistDepotPayload()` 在解析完成后的 chunk 去重、预算检查和下载循环。仅追加本日志，不修改应用源码或测试。
+
+### Protobuf 格式与输入边界
+
+- Manifest parser 的容器层将 payload / metadata 等 section 限制为默认 64 MiB；实际下载路径先由 `SteamDepotManifestArchive.extractSinglePayload()` 将 Manifest ZIP 解包输出限制为 64 MiB，再调用 `SteamDepotManifestParser.parse()`。因此长度字段不会仅凭其声明值直接越界读取。
+- `ProtobufReader.readVarint()` 最多读 10 bytes，并在第 10 byte 大于 1 时拒绝 UInt64 overflow；`readLengthDelimited()` 要求长度不超过 Int.max 且不超过当前嵌套消息剩余字节；fixed32 / fixed64 skip 也检查剩余长度。解析层没有发现整数越界或嵌套切片越界路径。
+- Payload → File → Chunk 只有有限的三层消息结构，不存在由输入任意递归嵌套引起的递归栈耗尽。重复文件和 chunk 字段按 repeated 结构追加；已知 singular 字段每次出现都会覆盖先前局部值，即保留最后一个值。本轮没有发现重复 singular 字段导致“第一值/最后值”语义反转的问题。
+- 未知字段按其 wire type 跳过，符合 Protobuf 的前向兼容解析方式；测试 `testValidManifestAndUnknownFields()` 已覆盖未知 varint 字段。当前 reader 拒绝 field number 0 和不支持的 wire type 3 / 4 / 6 / 7。
+- **未发现独立的嵌套长度越界问题**：单个 length-delimited 字段虽没有额外的 per-field 字节上限，但其长度始终受所属消息剩余字节和整个 64 MiB payload 上限约束。本轮不将“缺少每个嵌套字段各自的更小上限”单独定为缺陷。
+- 但该 reader 未设置总字段数、文件条目数或每文件 chunk 数量预算。64 MiB 输入上限约束了序列化字节量，却不能直接约束解析后 `SteamDepotManifestFile` / `SteamDepotChunk` / `String` / `Data` / Set 元素的对象数量及内存成本。该问题与第十九批已登记的“通用 Protobuf decoder 无字段数量上限”属于同一类资源预算缺口；本批确认 Manifest 专用 `ProtobufReader` 也存在该缺口，作为原问题的适用范围补充，不重复计为一项新发现。尤其 output / decoded-chunk budget 要到解析完成、构造文件及 chunk 数组之后才执行，不能保护解析阶段本身。
+
+### 新增发现
+
+#### P3 — Manifest Protobuf reader 未拒绝超过规范上限的 field number
+
+- `ProtobufReader.nextField()`（约第 901–912 行）将 tag 直接读为 UInt64，并计算 `number = Int(key >> 3)`；目前只检查 `number > 0` 和 wire type 是否属于 `[0, 1, 2, 5]`，没有检查字段号是否超过 Protobuf 允许的最大值。
+- Protobuf 正常 field number 范围是 1 至 `2^29 - 1`（536,870,911），tag 本身按 uint32 varint 编码。当前实现允许更大的 tag / field number 进入解析流程；若其 wire type 合法，未知字段就会被 `skip()` 跳过，最终可能接受一个并非合法 Protobuf wire message 的 Manifest。
+- 该行为不会把超范围字段误映射成已知字段，但会放宽格式验证边界，使畸形 / 损坏输入被当作可解析 Manifest 接受。当前测试只覆盖正常未知字段 99，没有覆盖最大合法字段号及超范围字段号。未观察到 Steam 返回此类 tag，也没有实机复现，定为条件性 P3。
+- 建议在 `nextField()` 验证原始 tag 不超过 `UInt32.max`，并验证 `fieldNumber <= 536_870_911`；对 tag 超过规范范围的输入直接抛出 `invalidProtobuf`。增加最大合法字段号可被 skip、超出一位即拒绝的边界 fixture。
+- 协议依据：Protocol Buffers 官方 Encoding 文档将 tag 定义为 `uint32 varint`；官方 Proto Limits 文档规定普通字段号范围为 1 至 `2^29 - 1`。参考：https://protobuf.dev/programming-guides/encoding/ 、https://protobuf.dev/programming-guides/proto-limits/ 。
+
+#### P2 — 每下载一个 chunk 都重新构建完整 uniqueChunks 集合，产生近似平方级工作量
+
+- `SteamDepotManifest.uniqueChunks`（约第 62–70 行）是计算属性。每次访问都会重新遍历所有 regular files 的所有 chunk 引用，并新建 `Set<Data>` 与结果数组以去重。
+- `SteamContentDirectoryClient.persistDepotPayload()` 的 chunk 下载循环（约第 1161–1164 行）先通过 `manifest.uniqueChunks.enumerated()` 生成迭代序列，但循环体内每处理一个 chunk 又调用一次 `manifest.uniqueChunks.count` 生成日志文本。该 count 不是 O(1) 属性读取，而是再次扫描全部文件和 chunk、重新构建 Set 与数组。
+- 若有 N 个基本互不重复的 chunk 引用，下载循环中的这条日志路径就会额外执行约 N 次完整 N 项去重；整体由近似 O(N) 的预处理放大到 O(N²)，同时反复分配临时 Set / 数组。Manifest 允许多文件、多 chunk，且没有显式 chunk 数量上限；64 MiB 序列化字节和 512 MiB decoded-byte 预算并不能保证 chunk 数很小（例如大量小文件 / 小 chunk）。
+- 对普通 chunk 数较少的 Mod，额外工作可能不明显；对高度碎片化或异常密集的 Manifest，它可能使下载阶段 CPU 时间和临时内存随 chunk 数平方增长，造成明显卡顿、耗电，甚至使任务在完成大量网络请求前难以推进。本轮为代码路径静态确认，没有实测大规模 Manifest 的耗时或内存峰值，也没有声称用户已遇到此故障，定为条件性 P2。
+- 建议在进入预算计算和下载循环时只计算一次 `let uniqueChunks = manifest.uniqueChunks`，并缓存 `uniqueChunkCount = uniqueChunks.count`；后续总字节预算、进度 totalUnits、enumerated 下载循环和日志都复用同一数组及 count。增加高 chunk-count 的性能 / 回归测试，确保去重只做一次，不在热循环中重建集合。
+
+### 测试覆盖核对
+
+- `testValidManifestAndUnknownFields()` 覆盖一个正常未知 varint 字段；没有覆盖非法超范围 field number、字段数量预算、极端文件条目数或极端每文件 chunk 数。
+- Manifest section / ZIP payload 的 64 MiB 限制、varint 溢出、length-delimited 截断、chunk ID 长度、chunk offset / file size 范围和后续 aggregate output / decoded chunk byte budget 均有独立代码检查；这些已有保护不等于解析对象数量上限。
+- 本批只做源码和既有 Smoke Test 静态核对，没有运行 CI、模拟器或 iPad 实机测试；没有修改任何测试或应用代码。
+
+### 本批结论
+
+- 新增 1 项条件性 P2：`manifest.uniqueChunks.count` 在每个 chunk 下载循环中重复重建集合，形成近似平方级工作量。
+- 新增 1 项条件性 P3：Manifest Protobuf reader 接受超过规范最大值的 field number。
+- 第十九批已登记的“Protobuf 字段数量无上限”现象扩展到 Manifest 专用 reader；作为既有问题的范围补充，不重复计数。
+- 未发现独立的 length-delimited 越界或任意递归嵌套问题；未知字段跳过和 singular 字段最后值覆盖行为未发现新的语义错误。
+- 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
