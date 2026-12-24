@@ -302,3 +302,44 @@ Apple 的 URLSession 文档说明，`bytes(for:delegate:)` 的 `delegate` 参数
 - 来源隔离、任务身份校验、Supply Station 描述符绑定、重试字段保留、按 task UUID 恢复完成状态、历史删除 journal 和 Steam Keychain 凭证隔离均有明确代码实现；本批未发现这些环节的新缺陷。
 - 新增一个 P3：Steam Web API 详情回退路径缺少响应 PublishedFileID 与请求 ID 的一致性校验；这是静态防御性风险，未观察到真实错配。
 - PR #2 继续保持 Draft / Open / Unmerged；未经用户明确授权不合并。后续继续检查剩余 diff 与已有 P2/P3 风险，不改应用代码。
+
+
+## 2026-12-25 续审批次（六）
+
+### 审查基线
+
+- PR #2 当前 HEAD：fc7b948a087db518cffe35abc6b03da04aa2a1bf；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。本批复核时 PR 为 Draft / Open / Unmerged，GitHub 返回 mergeable=true。
+- 对比最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9 与当前分支，6 个后续提交均只涉及 docs/PR2_CODE_REVIEW_LOG.md；未发现新增应用代码提交。
+- 本批只读检查 SupplyStationDownloadSession.swift、SteamContentDirectoryClient.swift、SteamCMAnonymousClient.swift、SteamCMProtocol.swift、DownloadManager.swift 与 Supply Station / CDN / CM 测试代码。仅追加本审查记录，不更改应用代码、main 或 PR 状态。
+
+### P2 生产调用链与测试覆盖再次核验
+
+#### Supply Station UGC CDN 重定向策略差异仍然存在
+
+- SupplyStationDownloadSession.init 为其 URLSession 设置了 SupplyStationCDNRedirectDelegate，该代理调用 DownloadRedirectPolicy.sameOriginHTTPS，设计意图是只允许保持同一 HTTPS origin 的重定向。
+- 但实际资源请求 requestBytes() 调用 SteamContentDirectoryClient.boundedResponse() 时没有提供 redirectPolicy 参数。
+- boundedResponse() 的默认值为 .preventHTTPSDowngrade，并且它会创建一个新的 SteamCDNRedirectDelegate，通过 session.bytes(for:delegate:) 把该代理显式绑定到当前任务。该任务级代理的策略只防 HTTPS 降级，不拒绝跨主机 HTTPS 跳转，因而弱于 Supply Station session delegate 所表达的同源意图。
+- Supply Station 的 endpoint query / 刷新后的 token query 会被组合进 Manifest 和 chunk 资源 URL。若 CDN 返回跨主机 HTTPS 重定向，并将授权 query 保留到跳转请求，参数可能被发送到原 origin 之外。当前证据确认的是重定向策略差异和潜在风险；没有实际跨域重定向记录，也没有已泄露真实令牌的证据。
+- 测试 testSteamCDNRedirectHandling 直接调用 SteamCDNRedirectDelegate，证明该代理的 .sameOriginHTTPS 策略本身会拒绝跨主机 HTTPS、降级和 URL userinfo；但它没有经过 Supply Station 的 requestBytes -> boundedResponse -> URLSession.bytes(delegate:) 实际生产调用链。testSupplyStationUGCSessionRefreshesCDNToken 与 testSupplyStationUGCHandlerEndToEndWithMockHTTP 测试 token 刷新、manifest/chunk 请求和文件组装，但 mock 返回的是直接 HTTP 响应，没有构造 3xx Location 跳转。因此真实调用路径的 redirect policy 回归覆盖仍缺失。
+- 建议：Supply Station 的 requestBytes() 显式传入 .sameOriginHTTPS；新增端到端 URLSession redirect 测试，确保同源 HTTPS 成功、跨主机 HTTPS / HTTP 降级 / userinfo 目标被拒绝，并断言授权 query 不会离开原始 origin。
+
+#### Steam Depot Key 缺少 CM 目录备用回退且拒绝错误被上层吞并
+
+- requestDepotDecryptionKey() 直接执行 loadCMServers()，目录 API 抛错会直接传播；目录返回空数组也直接抛 noCMServers。该方法没有像通用 performServiceMethod() 一样，在 CM directory 不可用或无结果时切换到 lastResortCMServers。
+- 获得目录后，它会遍历目录提供的候选 CM；对 anonymousLogonRejected、authenticatedLogonRejected、depotKeyRejected、serviceMethodRejected 这类明确授权/服务拒绝会停止尝试其他节点。这种错误分类本身与“明确拒绝不应通过换节点规避”的边界一致；尚缺的是目录不可用时的受控可用性回退。
+- SteamContentDirectoryClient.downloadAndSaveDepot() 在获取 Depot Key 时对除取消之外的所有错误执行宽泛 catch，设置 depotKey=nil 并继续；其中也包括 Steam 明确返回的 Depot Key EResult 拒绝。若实际内容需要 Depot Key，之后只会在 Manifest 文件名准备或 chunk 解密阶段出现较泛化的“缺少 key / encrypted chunk”错误，原始 EResult 不再用于 UI 分类；若内容本身不加密，则无密钥仍可能正常完成，所以不能一概把任何 Key 获取失败都判定为下载失败。
+- 当前自动化测试存在 testSteamDepotKeyRequestPacket（仅验证请求 packet / 字段）以及 CDN redirect policy 单元测试。对 requestDepotDecryptionKey() 本身没有找到独立 mock-CM 测试覆盖目录 API 失败、备用节点、明确 AccessDenied / DepotKey EResult、成功响应中的 depot ID 与 32-byte key 校验。相关可选实时探针会在实时流程中调用 Depot Key，但那不是稳定的自动化回归测试。
+- 建议：在不更改 Steam 授权语义的前提下，为 Depot Key 请求补上受预算限制的备用节点候选；保留明确拒绝原因并在后续确实需要 key 时给出有来源的错误。添加可确定的 mock-CM 测试覆盖 directory failure/empty、fallback success/failure、EResult denial、响应 depotID/key 长度校验。不得为了修复可用性而忽略 Steam 的明确 AccessDenied。
+
+### 其他安全边界复核
+
+- Steam Manifest Request Code 路径仍区分明确授权拒绝与传输不可用：明确拒绝时阻止无请求码的 CDN fallback；仅传输 / 协议可用性错误才尝试 public CDN 路径。CDN Auth Token 只在服务器返回 401/403 且已获得正数 Manifest Request Code 后通过 Steam CM 请求；带 request code / token query 的请求要求 HTTPS，同源 HTTPS 重定向。
+- 普通公开 chunk 候选在 Steam Directory 声明支持时仍可能使用 HTTP；该路径不携带请求码或 CDN 授权 query。含 auth query 的 chunk URL 被限制为 HTTPS 和同源 HTTPS redirect。当前未发现把 Steam CDN auth query 主动放入 HTTP 请求的路径。
+- Supply Station UGC 的 descriptor query / token query 和 depot key 均留在 download-scoped actor / 内存对象中；测试确认请求不附带 Steam Authorization 或 Cookie header。该点不抵消上文 UGC query 在宽松跨主机重定向下可能被转发的风险。
+- Steam CM 目录 fallback 及 Depot Key 错误吞并问题仍然属于已登记 P2，本批属于重新定位和测试覆盖核对，不重复计数；没有发现 Steam 授权绕过或真实凭证泄漏。
+
+### 本批结论
+
+- 两个 P2 的生产代码差异均再次确认；同时确认现有测试覆盖的是代理策略单元或普通 UGC 请求流程，并没有验证最关键的 Supply Station 真实重定向调用链，也没有完整的 Depot Key mock CM 行为测试。
+- 本批未新增应用代码缺陷分类；Round 5 的 P3（Steam Web API 详情回退缺少响应 PublishedFileID 与请求 ID 比对）仍未修复，仍没有真实错配证据。
+- PR #2 保持 Draft / Open / Unmerged；未经用户明确授权不合并。下一轮继续审查未覆盖的协议响应校验、下载写入边界与剩余 PR diff；所有代码改动仍须由用户明确授权后另行处理。
