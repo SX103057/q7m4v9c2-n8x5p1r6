@@ -1236,3 +1236,36 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 新增 1 项条件性 P3：PICS 将 EResult.TryAnotherCM（48）作为通用 serviceMethodRejected 终止，未按协议切换到备用 CM；明确 AccessDenied 仍必须终止。
 - 本批为代码路径、协议定义与测试覆盖静态复核，没有运行 CI、模拟器或 iPad 实机测试；没有声称 Steam 真实返回过该 EResult。
 - 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged。应用源码、main、分支名、仓库权限及可见性均未修改。
+
+
+## 2026-12-25 续审批次（二十五）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：`5242a5a8d7c10c24e6b9bc34e01f856014e61625`；base/main：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。写入前 PR 为 Draft / Open / Unmerged。
+- 对照最后一次应用代码测试基线 `0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9`，分支领先 25 个提交、落后 0 个提交；差异文件只有本审查日志，应用源码未变化。
+- 本批只读复核 PICS AccessToken / ProductInfo 嵌套消息的字段定义、`SteamProtobufMessage.firstVarint()` / `firstBytes()` 取值规则、PICS payload parser 以及 `testSteamPICSRequestAndResponseParsing`。仅追加本日志，不修改应用源码。
+
+### 新增发现
+
+#### P3 — PICS 嵌套单值字段采用 first-wins，与 Protobuf last-wins 规则不一致
+
+- Steam PICS schema 将 `CMsgClientPICSAccessTokenResponse.AppToken.appid`（field 1）和 `access_token`（field 2）定义为 `optional uint32` / `optional uint64`；它们是单值字段，而外层 `app_access_tokens`（field 3）才是 repeated。PICS ProductInfo 的嵌套 `AppInfo.appid`、`missing_token` 等字段同样定义为 optional 单值字段（协议 schema：https://docs.rs/crate/steamroom/latest/source/proto/steam/steammessages_clientserver_appinfo.proto）。
+- Protobuf 官方编码规则要求解析器允许非 repeated 单值字段在 wire bytes 中重复出现；对同一字段，后出现的值生效（last one wins），而不是 first one wins（https://protobuf.dev/programming-guides/encoding/#last-one-wins）。
+- 当前 `SteamProtobufMessage.firstVarint()` 会返回该字段第一次出现且 wire type 为 varint 的值。 `SteamPICSPayloadParser.accessToken()` 用它读取 AppToken 内的 appid 与 access_token；`productInfo()` 也用它读取嵌套 AppInfo 的 appid / missing_token，并用 `firstBytes()` 读取 buffer。因而，当一个嵌套消息包含重复且冲突的 singular 字段时，当前解析结果可能与标准 Protobuf 解析结果相反。
+- 例如一个 AppToken 先出现 `appid=requestedAppID`，随后又出现 `appid=anotherAppID`，当前代码会读到第一个 requestedAppID，并把其中 access_token 归到请求 AppID；标准 Protobuf 语义则以后一个 AppID 为准。反向顺序也会导致解析器忽略标准语义下实际匹配 requestedAppID 的记录。重复 access_token 时，当前代码同样会取第一个值，而非最后一个值。
+- 这会使异常 / 非规范 PICS payload 的 AppID 与 token 关联发生偏差，并削弱现有 requested-AppID 过滤的可靠性；它不证明 Steam 实际发出过此类重复字段，也没有证据表明真实令牌曾被错用。本批没有真实异常响应或实机复现，定为条件性 P3。
+- 建议：在 PICS 嵌套单值字段读取处实现符合协议的 last-wins 语义，或选择明确拒绝同一 singular field 的冲突重复值；不能静默采用 first-wins。若采用严格拒绝策略，应明确这是输入校验策略，并保留正常单值字段解析。补充 fixture：AppToken.appid / access_token 重复且值相同、重复且值冲突，以及 ProductInfo AppInfo.appid 重复冲突，验证不会把另一 AppID 的 token 或 buffer 归到当前请求。
+- 当前 `testSteamPICSRequestAndResponseParsing` 验证了普通单值 AppToken、明确 denied 和 ProductInfo 正常 / missing-token / unknown-AppID 情况，没有重复 singular field 的 fixture，也没有对照生成式 Protobuf parser 的 last-wins 语义。
+
+### AccessToken 接收与请求关联复核
+
+- AccessToken 请求的返回通过 `receivePICSResponse()` 同时匹配预期 message ID 和当前 jobIDTarget；成功响应头若带非 OK resultCode 会转成 serviceMethodRejected；响应超时和 ClientLoggedOff 均有显式路径。本轮未发现新的跨 job 响应关联问题。
+- AccessToken parser 对目标 AppID 的明确 denied 列表与 access token 列表分开处理；同一响应同时包含 denied 与 token 时，调用方的 `!denied` guard 会优先失败，未发现绕过明确拒绝的路径。
+- Round 23 的“未返回 token 且未明确 denied 被误判 AccessDenied”和 Round 24 的“TryAnotherCM 未切换 CM”分别发生在 token-result 分类和 EResult 节点错误分类；本轮 last-wins 问题是嵌套字段解析语义差异，不重复上述问题。
+
+### 本批结论
+
+- 新增 1 项条件性 P3：PICS AccessToken / ProductInfo 嵌套单值字段通过 firstVarint / firstBytes 读取，与 Protobuf singular-field last-wins 规则不一致；异常重复字段可能使 AppID 与 token / buffer 错误关联。
+- 本批为协议 schema、解析器与自动化测试静态复核，没有执行 CI、模拟器或 iPad 实机测试；没有声称 Steam 真实返回过冲突重复字段。
+- 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged。应用源码、main、分支名、仓库权限及可见性均未修改。
