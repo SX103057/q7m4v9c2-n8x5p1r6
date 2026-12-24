@@ -522,3 +522,50 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 下载队列串行执行、取消传播、任务状态转换、SteamPipe 事务式写入与下载历史删除恢复通过本轮静态复核；没有新增独立问题。
 - 再次确认既有启动恢复问题，不重复编号、不改代码。
 - 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
+
+
+## 2026-12-25 续审批次（十一）
+
+### 审查基线与范围
+
+- PR #2 HEAD：8f1dcd56e53d0ed62dd7e56798ea31d503b8fcc9；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。本批写入前 PR 为 Draft / Open / Unmerged，GitHub 返回 mergeable=true。
+- 相对最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，11 个后续提交只改动 docs/PR2_CODE_REVIEW_LOG.md；应用源码未变化。
+- 本批只读检查 WorkshopDownloaderApp、ContentView 根视图生命周期、onAppear / onDisappear / onChange / .task 使用、SteamQRLoginSheet 二维码轮询和认证回调，以及 Info.plist / Xcode target background 配置。仅追加本审查日志，不改应用源码。
+
+### 新增发现
+
+#### P2 — Steam QR 登录页重试轮询使用未受视图生命周期管理的非结构化 Task
+
+- SteamQRLoginSheet 首次进入时使用 SwiftUI .task { await beginAndPoll() }。该任务由 SwiftUI 视图生命周期管理，视图退出时会取消。
+- 但错误状态下显示的“重新获取二维码”按钮使用 Task { await beginAndPoll() } 启动非结构化任务；没有保存 Task 句柄，也没有在 sheet dismiss / onDisappear 时调用 cancel。
+- beginAndPoll() 内部循环只检查 !Task.isCancelled，但重试 Task 不会因为 sheet 被 dismiss 而自动取消。因此用户点击“重新获取二维码”后再关闭登录页，轮询仍可能继续发出 Steam CM QR poll 请求。
+- 更重要的是，轮询成功后代码会先调用 SteamAccountSessionVault.shared.store(verified, rememberOnThisDevice: rememberOnThisDevice)，再调用 onAuthenticated(verified) 和 dismiss()。store() 即使 rememberOnThisDevice=false，也会更新当前进程的 cachedSession；因此页面关闭后的重试任务若随后认证成功，仍可能让应用意外进入已登录状态。remember=true 时还会按用户此前勾选的选项写入 Keychain。
+- ContentView 的 sheet onDismiss 会重新读取 SteamAccountSessionVault.shared.current()，进一步确认这类异步成功可以反映到已关闭的登录 UI 之外。
+- 定级 P2：用户显式点击“取消”后，认证流程仍可能后台继续并更改应用的账号会话状态；同时多余轮询持续占用网络与 CM 资源。代码路径确认，但本轮没有实测到真实用户误登录或长时间后台请求。
+- 建议：把重新获取二维码操作纳入 .task(id:) / 可取消的视图任务，或持有唯一 Task 句柄并在 sheet 消失时取消；对 dismiss / cancelled 状态增加最终提交前的 Task.checkCancellation()，确保取消后不会 store token 或调用 onAuthenticated。避免重试按钮产生不能追踪的 Task。
+
+### 生命周期与后台执行复核：未新增独立发现
+
+- WorkshopDownloaderApp 的 WindowGroup 固定创建 ContentView()；ContentView 根层只有 .onAppear { loadApplicationState(); autoLoadInitialSteamBrowseIfNeeded() }，没有 scenePhase 观察，也没有根视图 onDisappear 处理下载 worker。
+- Info.plist 未配置 UIBackgroundModes；项目中未发现 BGTaskScheduler 注册或 background URLSession 配置。故当前实现没有声明可靠的后台继续下载能力。应用切到后台后，普通 Swift Task / 默认 URLSession 处理最终可能随应用挂起而暂停；若进程被系统终止，启动恢复把当时仍为 running 的任务依据历史记录重新判定。该行为属于当前实现边界；除非产品承诺后台持续下载，否则本轮不单独列为缺陷。
+- ContentView 是 WindowGroup 根内容，切换 Tab 不会重新创建一个新的独立下载 worker；队列 worker 由 activeDownloadTask 单实例守卫，且单 worker 串行 await activeTransferTask。未发现 SwiftUI 普通 Tab 切换会重复创建队列 worker 的代码路径。
+- 首次 QR .task 会随视图生命周期管理；本轮新增问题只限于错误后手动重试所创建的 Task {}，关闭页面后可能继续轮询。不得扩大描述成所有 QR 轮询都不会取消。
+- 根视图启动恢复 didRestoreTaskState 早于历史 / 任务恢复成功设置的问题仍是第十轮已记录的 P2，本轮不重复编号。
+
+### 既有问题状态
+
+- P2：启动恢复在恢复成功前设置 didRestoreTaskState，历史读取错误可能导致误标 interrupted 且同一页面生命周期不再自动重试，仍未修复。
+- P2：Supply Station UGC per-task redirect policy 未显式传入 same-origin 策略，仍未修复。
+- P2：Depot Key CM 目录失败缺少备用回退、上层吞并拒绝错误，仍未修复。
+- P2：公开 SteamPipe 在 HTTPS 失败后回退 HTTP 的内容真实性风险，仍待产品决策。
+- 本轮新增 1 项 P2：Steam 二维码登录失败后重试使用未受 sheet 生命周期管理的 Task，关闭页面后可能继续轮询并异步写入账号会话。
+- P3：Steam Web API 详情 fallback 未核对返回 PublishedFileID，仍未修复。
+- P3：Manifest Signature section 缺失 / 重复未校验，仍未修复。
+- P3：CM uint32 字段使用 truncating conversion，仍未修复。
+- P3：VBKV CRC32 未验证，仍未修复。
+
+### 本批结论
+
+- 新增 QR 登录重试任务生命周期问题；确认其可能越过登录页取消动作并在稍后变更账号会话状态。
+- 未发现根 Tab 页面切换导致下载 worker 重复执行；当前产品也未配置后台持续下载能力，本轮将其记录为明确实现边界，而非未经承诺的功能故障。
+- 本批仅追加审查日志；PR #2 保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限与可见性均未修改。
