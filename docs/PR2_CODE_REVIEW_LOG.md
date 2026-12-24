@@ -1431,3 +1431,41 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 已登记的 QR 登录重试任务生命周期 P2 仍未修复；本轮只确认其仍存在，不重复登记。
 - 本批为源代码、协议 schema 与测试覆盖静态复核，没有执行 CI、模拟器或 iPad 实机测试。
 - 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged。应用源码、main、分支名、仓库权限及可见性均未修改。
+
+
+## 2026-12-25 续审批次（三十）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：04e2b07d7ff694bba48ef88d042b20f103ebff5e；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 30 个提交、落后 0 个提交；当前差异仍只有审查日志，应用源码未变化。
+- 本批只读检查 Steam 已登录 CM 请求的会话上下文、SteamPipe Manifest/CDN 授权/Depot Key 调用链、账号清除行为，以及 QR BeginAuth / PollAuth 的 service-method 发包类型与相关 Smoke Test。仅追加本日志，不修改应用源码。
+
+### 新增发现
+
+#### P2 — QR BeginAuth / PollAuth 的 nonAuthenticated 标记在 CM 候选循环中丢失
+
+- SteamCMAnonymousClient.beginQRCodeAuthentication() 与 pollQRCodeAuthentication(challenge:) 分别调用外层 performServiceMethod()，并显式传入 nonAuthenticated: true（约第 216–239 行）。
+- 外层 performServiceMethod() 接收该参数（约第 1252–1257 行）；但在枚举 CM 候选并调用 endpoint 重载时（约第 1291–1300 行），只传递 methodName、requestBody、endpoint 与 candidateNumber，没有继续传递 nonAuthenticated。
+- endpoint 重载 performServiceMethod() 的 nonAuthenticated 默认值为 false（约第 1783–1793 行）。因此 QR 调用实际进入普通认证分支：没有 accountSession 时先发送匿名 ClientLogon，接收匿名 LogOnResponse，再通过普通 clientRequestPacket() 发送默认 EMsg.ServiceMethodCallFromClient；它不会走 nonAuthenticatedServiceMethodPacket() 分支，也就不会发送预登录专用的 EMsg.ServiceMethodCallFromClientNonAuthed。
+- SteamKit 的 SteamUnifiedMessages.SendMessage() 明确按当前 SteamID 是否为空选择消息类型：尚未登录时使用 ServiceMethodCallFromClientNonAuthed，有 SteamID 时使用 ServiceMethodCallFromClient（参考实现：https://github.com/SteamRE/SteamKit/blob/master/SteamKit2/SteamKit2/Steam/Handlers/SteamUnifiedMessages/SteamUnifiedMessages.cs）。SteamKit 官方 QR 示例是在 CM Connected 后直接 BeginAuthSessionViaQRAsync，收到 refresh token 后才执行 LogOn（https://github.com/SteamRE/SteamKit/blob/master/Samples/001_AuthenticationWithQrCode/Program.cs）。
+- 因而，当前下载器的二维码 BeginAuth 与 PollAuth 发包路径偏离 SteamKit 的预登录流程：它们被包装在匿名登录会话中，并使用普通已登录服务消息类型。该差异可能导致 Steam Authentication 服务拒绝请求或二维码登录无法正常完成。静态代码可以确认消息类型选择错误；本批没有真实 Steam CM 服务端复测，因此不声称已观察到确定的线上拒绝结果。
+- 现有 testSteamQRCodeAuthenticationProtocol() 覆盖 QR 请求 body、轮询响应解析，以及 authenticated LogOn 初始 header 等协议细节；但没有通过外层 performServiceMethod() 验证 nonAuthenticated 标记会传到 endpoint 重载，也没有断言 BeginAuth / PollAuth 最终选择 EMsg.ServiceMethodCallFromClientNonAuthed。该测试缺口无法捕获本问题。
+- 建议：将 nonAuthenticated 参数显式传递到 endpoint 重载，并增加可注入/可观察发包类型的测试，分别断言 QR BeginAuth 与 PollAuth 在无登录会话时使用 NonAuthed EMsg；普通 Steam CM 已登录服务调用仍使用 Client EMsg。不要通过匿名 LogOn 来替代预登录调用。
+
+### 已登录会话上下文复核
+
+- 普通 authenticated CM service 请求先发送 token-based ClientLogon；receiveAuthenticatedLogon() 从成功 LogOnResponse 的 ProtoHeader 读取本次 steamID 与 clientSessionID，形成 SteamCMSessionContext；随后 clientRequestPacket() 使用该上下文构造服务请求头。心跳 reply 也使用同一上下文。本轮未发现把缓存的 steamID64 直接当作新 CM 会话 header，或把前一次连接 sessionID 用到另一条 CM socket 的路径。
+- SteamContentDirectoryClient.downloadAndSaveDepot() 在同一下载作用域内使用传入的 cmClient 请求 ManifestRequestCode、CDN Auth Token 与 Depot Decryption Key；manifest/chunk 401/403 后调用的 token provider 也引用该 cmClient。没有发现这些阶段之间切换到另一个账号 session 的路径。Steam 仍独立决定每个请求的实际授权结果；本轮没有发现绕过明确拒绝的新增路径。
+
+### 账号清除与正在执行任务的边界
+
+- SteamAccountSessionVault.current()/store()/clear() 在同一 NSLock 临界区内操作内存缓存与 Keychain；clear() 成功返回前会删除 Keychain 项并清空缓存。之后新建的下载 CM client 会读取到 nil，不会重新从 vault 取回旧会话。
+- DownloadTaskExecutor 在 SteamPipe 下载执行过程中创建 SteamCMAnonymousClient(accountSession: SteamAccountSessionVault.shared.current())。一旦该 client 建立，accountSession 就是值快照；正在执行的下载可在清除操作之后继续用这份内存副本完成后续 Manifest/CDN token/Depot Key 请求。clear() 不会主动取消现有下载任务，也不等于在 Steam 服务端撤销 refresh token。
+- 当前界面承诺的是“清除本应用的 Steam 登录信息”，没有明确承诺立即终止全部在途请求或撤销 Steam 服务器端令牌。因此本轮将其记录为需要准确理解的行为边界，不单独定为缺陷；若产品预期是立即停止所有后续凭证使用，则应另行定义清除时的下载取消与会话失效策略。
+
+### 测试与执行边界
+
+- 本批检查了 Swift 调用链、消息构造分支、现有 QR Smoke Test 与 SteamKit 参考实现；没有运行 CI、模拟器或 iPad 实机测试，也没有发送真实 QR 登录请求。
+- 本轮新增 1 项 P2：QR BeginAuth / PollAuth 的 nonAuthenticated 标记在 CM 候选循环中丢失，导致预登录认证请求走普通匿名登录后的 Client EMsg。
+- 本轮没有修改应用代码、测试、工作流、权限或其他文档；只追加本审查日志。PR #2 继续保持 Draft / Open / Unmerged，main、分支名、仓库权限与可见性均未修改。
