@@ -615,3 +615,56 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 前置计划存储的数据结构和独立校验总体完整；新增问题集中在计划快照与下载历史/实际文件生命周期脱节。
 - 未发现前置计划存储会保存 URL、token 或凭证；任务队列仍由 DownloadTaskStore 独立负责。
 - 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
+
+
+## 2026-12-25 续审批次（十三）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：34ce812888da350d13c7376ab08972df14b5b72b；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / open / Unmerged，GitHub 返回 mergeable=true。
+- 对照最后一次应用代码测试基线 `0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9`，写入前分支领先 13 个提交、落后 0 个提交；此前差异只有本审查日志文件，未见应用源码变化。
+- 本批检查 ContentView 的前置检查入口、计划创建/替换/容量管理、任务身份匹配和流程卡片；同时核对 DownloadTaskStore、DownloadPrerequisiteResolver、Steam 与 Supply Station 下载处理器及对应 Smoke Tests。仅追加本日志，不修改应用源码。
+
+### 身份关联核查：未发现跨来源串线
+
+- DownloadTaskRecord 为每次入队任务分配独立 UUID，并保存 source、sourceItemID、appID、publishedFileID；Steam 执行处理器还会验证来源及条目标识一致性。
+- DownloadPrerequisiteResolver 判断本地完成项和 queued/running 任务时，均要求 source、appID、publishedFileID 匹配；Steam 与 Supply Station 的相同 AppID/PublishedFileID 不会被互相当成已下载或正在排队。
+- 流程卡片按来源和 Workshop 条目标识关联任务，没有将单个任务 UUID 直接写入计划。相同来源下被多个父 Mod 共同依赖的前置项会共享同一条任务状态；在当前设计下，这本身不构成错误关联。
+- 因此本轮不把“任务记录没有 parentPlanID”单独列为缺陷。它意味着计划依靠条目身份回查任务，计划被移除后不能从任务记录反向重建该计划的分组信息；这一影响与下述计划容量淘汰问题相关。
+
+### 新增发现
+
+#### P3 — 前置计划数量达到 10 项后，无条件淘汰最早计划，可能丢失仍在执行任务的流程视图
+
+- ContentView.recordPrerequisiteDownloadPlan() 在新增计划后检查数量；超过 10 项时直接 removeFirst()，没有检查最早计划的父任务是否 queued/running，也没有优先清理已结束计划或向用户提示。
+- PrerequisiteDownloadPlanStore.maximumEntries 同样固定为 10；计划存储只保存父 Mod、依赖清单和状态快照。DownloadTaskStore 的任务记录独立保存，并不包含对应 plan UUID。
+- requestWorkshopDownload() / queueMissingPrerequisitesAndCurrent() 在每轮准备结束后会清除 prerequisiteCheckingKey / prerequisitePreparationKey；下载队列仍可能正在执行前一批任务，因此用户可以在前一流程尚未完成时继续创建其他条目的流程。第 11 个计划到来时，最早计划可能仍有父任务或前置任务排队/运行。
+- 被淘汰的只是计划快照，不会取消或删除 DownloadTaskStore 中的任务，也不会删除已下载文件；但对应的流程卡片及父/前置分组关系不再显示。之后任务完成时，prerequisitePlanParent() 也无法再找到被淘汰的计划，用户只能在普通任务/历史区域分别查看结果。
+- 定级 P3：属于有界历史保留策略没有保护活动流程，可能让尚未完成的流程失去分组追踪；不是下载任务被取消、文件被删除或任务身份发生串线。本轮确认代码路径，未实机复现。
+- 建议：添加新计划时优先淘汰父任务已进入终态的最旧计划；若 10 项全都仍活动，则暂不淘汰并向用户明确提示容量已满，或提供显式清理已完成流程的入口。若产品有意只保留最近 10 项，也应在创建第 11 项时告知用户即将移除哪一项流程视图。
+
+### 测试覆盖核对
+
+- testPrerequisiteDownloadPlanStore 覆盖了存储最多 10 项的边界：直接写入 11 条时应拒绝写入，并验证原有有效文件不被覆盖。
+- 该测试只覆盖 Store 的容量校验，不覆盖 ContentView.recordPrerequisiteDownloadPlan() 的 removeFirst() 淘汰策略，也没有覆盖“最早计划仍有 queued/running 任务时创建第 11 个计划”的情形。
+- 当前工程没有 XCTest/UI 自动化目标；本轮为静态代码审查，未执行设备测试。因此不报告为实机复现。
+
+### 既有问题状态
+
+- P2：启动恢复在恢复成功前设置 didRestoreTaskState，历史读取错误可能导致误标 interrupted 且同一页面生命周期不再自动重试，仍未修复。
+- P2：Supply Station UGC per-task redirect policy 未显式传入 same-origin 策略，仍未修复。
+- P2：Depot Key CM 目录失败缺少备用回退、上层吞并拒绝错误，仍未修复。
+- P2：公开 SteamPipe 在 HTTPS 失败后回退 HTTP 的内容真实性风险，仍待产品决策。
+- P2：Steam 二维码登录失败后重试使用未受 sheet 生命周期管理的 Task，关闭页面后可能继续轮询并异步写入账号会话，仍未修复。
+- P3：前置计划对“本地已存在”的判断是静态快照；历史/文件删除后计划状态不刷新，仍未修复。
+- 本轮新增 1 项 P3：计划达到 10 项后无条件淘汰最早快照；尚未完成的活动流程可能失去分组追踪。
+- P3：Steam Web API 详情 fallback 未核对返回 PublishedFileID，仍未修复。
+- P3：Manifest Signature section 缺失 / 重复未校验，仍未修复。
+- P3：CM uint32 字段使用 truncating conversion，仍未修复。
+- P3：VBKV CRC32 未验证，仍未修复。
+
+### 本批结论
+
+- 来源隔离与前置条目任务身份匹配具备 source + AppID + PublishedFileID 三重限定；未发现 Steam / Supply Station 之间的任务状态串线。
+- 新增风险限于 10 项计划快照的无条件淘汰：底层下载任务继续存在，但活动流程的分组界面和计划级结果汇总可能消失。
+- 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
