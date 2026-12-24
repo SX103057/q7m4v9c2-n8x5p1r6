@@ -224,3 +224,39 @@ Apple 的 URLSession 文档说明，`bytes(for:delegate:)` 的 `delegate` 参数
 ### 后续审查范围
 
 继续检查剩余测试覆盖、工程配置、Steam UGC 文件写入与 Supply Station 调用边界，并确认 README / PROJECT_CONTEXT / 协议说明的当前状态摘要。PR #2 保持 Draft / Open / Unmerged；未经用户明确授权不合并。
+
+
+## 2026-12-24 续审批次（四）
+
+### 审查基线
+
+- 本批审查时 PR #2 HEAD：`05433d0fe3509f1f5e6bb2fe1790fb8dc7c7f9a3`；base/main：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。PR 仍为 Draft / Open / Unmerged。
+- Xcode 工程、CI workflow、Smoke Test 入口与测试函数、README、PROJECT_CONTEXT、STS2 产品需求、Steam UGC 协议文档已核对。
+- 未修改应用代码、工程配置或 main。
+
+### 工程设置结论
+
+- 当前 Xcode 工程只有一个 `WorkshopDownloader` iOS Application target；没有独立 XCTest target、`XCTest` test bundle、SwiftUI UI test target 或测试 target dependency。
+- Deployment Target 为 iOS 16.0；Swift language version 为 5.0；设备族为 iPhone / iPad（`TARGETED_DEVICE_FAMILY=1,2`）；Debug/Release target 均设置 `CODE_SIGNING_ALLOWED=NO`。这与当前“远程构建未签名 IPA、由用户自行合法签名安装”的交付边界一致，不是应用构建缺陷。
+- 唯一远程 SPM 依赖为 `meta/zstd`，工程使用 `exactVersion=1.5.7`；CZlib / CLZMA 为仓库内 Vendor 源码。没有发现浮动的 zstd 版本范围。
+- Workflow 用 `xcodebuild` 构建完整 Release app；另用 `swiftc` 编译一组协议、下载、存储、Manifest、Supply Station handler 源文件与命令行 Smoke Test 程序。该独立编译不包含 SwiftUI `ContentView.swift`，但完整应用仍由前面的 Xcode Release build 编译。不要将命令行 Smoke Test 描述为 XCTest 或 UI 测试。
+- Smoke Test 源码中定义了 89 个 `test...` 函数；主入口实际调用 89 次，89 个函数全部被调用，没有发现遗漏、重复或调用了不存在的测试函数。
+- Workflow 中实时 Steam / PICS / CM / Supply Station 探测步骤设置 `continue-on-error: true`；真实 Supply Station UGC 传输还需手动触发。因此 workflow 总体 success 不能自动推出每项在线业务探测或真实 UGC 文件传输成功。
+
+### 文档现状复核
+
+- `README.md` 当前开发状态摘要仍引用 CI #669 / 88 Smoke Tests / 应用 SHA `80224e127...`；当前应用代码审查基线已是 CI #681 / 89 Smoke Tests / SHA `0e52ecb5...`。README 内已经记载的旧 CI 和真机测试历史应保留；需要更新的是“最近成功 CI”和当前构建产物摘要。
+- `PROJECT_CONTEXT.md` 第 5 节与第 9 节标记为截至 2026-12-23，但仍把 CI #669、88 tests、SHA `80224e127...` 写作最新当前状态。该文件声称第 5、9 节是权威当前摘要，故这个过时信息会误导后续协作者；历史日期记录无需删除。
+- `docs/STS2_PRODUCT_REQUIREMENTS.md` 第 1 节仍把 Steam Community HTML/SSR 作为公开浏览主路径并只描述 7 天排序；第 6 节仍把依赖提示列为未来工作；第 7 节说当前版本尚未实现可靠依赖识别。当前应用已优先使用 Steam CM QueryFiles、支持 7/30/365 天，并实现了基于 RequiredItems 的依赖检查、图展开和用户确认后的队列编排。因此这份未标记为历史的“需求/验收计划”仍有实质性状态陈旧问题。应同步当前功能边界和仍未验收的部分，不要删除合集与运行依赖不同的安全区分。
+- `docs/STEAM_UGC_PROTOCOL.md` 第 2.3 节仍称 Supply Station 默认适配器未配置，且要求未来才接入；当前 `SupplyStationAPIClient`、`SupplyStationDownloadTaskHandler` 与 `SupplyStationDownloadSession` 已在默认任务执行器链路中注册，处理 UGC 与 DIRECT。第 13 节标记为权威更正，但没有覆盖第 2.3 节的 Supply Station 状态；旧第 5/7 节仍含早期“尚未实现”的文字，后续更正只部分覆盖。用户或协作者按前部内容阅读会得到错误当前状态。仅需修正当前实现摘要，保留日期化协议研究和旧实现历史。
+- 上述 README / PROJECT_CONTEXT / STS2 requirements / Steam UGC protocol 的陈旧状态之前已列入 P3 文档风险；本批确认问题仍在，未把它们重复统计成新的应用代码缺陷。
+
+### 覆盖边界与未发现项
+
+- 现有测试确实调用了 89 个函数，覆盖 Manifest 解码/写入、ZIP exporter、任务与历史存储、Steam 协议、PICS parser、版本 resolver、Supply Station UGC/DIRECT mock HTTP handler 等。
+- 仍没有 Xcode UI automation，也没有真实的 Supply Station UGC cross-origin redirect integration test；这与此前记录的重定向策略差异 P2 相吻合。
+- 本轮没有确认新的应用代码缺陷。工程设置本身未发现构建阻断项；需要处理的是前述 P2 调用路径风险与 P3 当前文档摘要陈旧问题。
+
+### 下一步审查
+
+继续核对下载队列到来源 handler 的身份/授权/历史写入交叉路径，以及所有尚未覆盖的 PR diff 文档边界。完整审查尚未结束。PR #2 保持 Draft / Open / Unmerged；未经用户明确授权不合并。
