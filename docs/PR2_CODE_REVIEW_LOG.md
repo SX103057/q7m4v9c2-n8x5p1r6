@@ -102,3 +102,46 @@
 ### 后续审查范围
 
 本记录不表示 PR #2 全量审查已经完成。仍需继续核对剩余差异文件、协议解析边界、测试夹具/测试覆盖、工程设置及各模块间的调用关系。CI 通过只验证 CI 实际执行的编译和测试范围，不替代 SwiftUI 真机交互、登录和授权内容下载验收。
+
+
+## 2026-12-24 续审批次
+
+### 审查基线与状态
+
+- 本批只读审查基线：当前文档分支 HEAD `4457cb246bcfabf8fc82833d1bbe7cae4b7126ce`；应用代码仍以 CI #681 已验证的 `0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9` 为准。
+- PR #2 仍为 Draft / Open / Unmerged；base/main 为 `f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。本批未改应用代码或 `main`。
+- 已核对当前 Xcode 工程只有一个 Application target；CI 通过 `swiftc` 单独编译并运行 `Tests/ManifestParserSmokeTests.swift`。因此 89 项 Smoke Tests 不是 XCTest / SwiftUI UI 自动化测试，不能覆盖 SwiftUI sheet 生命周期、实际布局、交互状态和真机呈现竞态。
+
+### 新增确认的文档问题
+
+#### P3 — README 将前置依赖流程描述为只读展示，已落后于当前功能
+
+`README.md` 的“任务、历史与文件安全”仍称前置项目只展示、不自动下载。当前 `ContentView` 已提供用户主动选择“下载缺失前置并继续当前 Mod”的流程；确认后会准备缺失前置并将前置及当前 Mod 加入队列。README 也只描述页面 RequiredItems 区块，没有准确说明当前 Steam CM 结构化查询与页面 fallback 的分工。用户按 README 理解功能时会误以为没有可选的前置下载流程。
+
+建议：将行为表述为“默认先检查并展示；用户明确选择后才将缺失前置与当前 Mod 加入队列”，并注明 CM / 页面数据源及不可验证状态。
+
+#### P3 — STS2 产品需求文档的验证矩阵与开发顺序仍停留在早期阶段
+
+`docs/STS2_PRODUCT_REQUIREMENTS.md` 的第 5、6、7 节仍把 STS2 专项验证、依赖关系提示与更新检测列为未完成/未来工作；但当前分支已实现来源版本检查、RequiredItems 读取、依赖图展开和用户确认后的队列编排，且其中部分流程已由用户验收。该文档第 1 节也仍把 Steam Community HTML/SSR 描述成公开浏览主路径，没有反映 CM QueryFiles 的当前优先路径。它不是带日期的历史日志，容易被误读为当前状态。
+
+建议：同步当前能力与验证边界，将尚未验收的真机项单独列出；保留历史日期记录，不将 CI 在线探测写成真实下载验收。
+
+#### P3 — Steam UGC 协议文档仍将已启用的 Supply Station 适配器标成未配置
+
+`docs/STEAM_UGC_PROTOCOL.md` 第 2.3 节称默认适配器未配置、尚未接入；当前分支实际通过 `SupplyStationAPIClient`、`SupplyStationDownloadSession` 和来源专用 task handler 执行目录、详情、descriptor、UGC / DIRECT 下载。该段属于当前边界说明而非历史记录，结论已不正确。
+
+建议：改为说明已接入的公开 API / 下载实现和实际授权边界，并保留不调用未公开 Steam 凭据或私有授权端点的原则。
+
+### CI 与真机验证边界补充
+
+- 当前 `.github/workflows/ios-build.yml` 的实时探测步骤均设置 `continue-on-error: true`，包括手动触发的真实 Supply Station UGC 文件传输步骤。因此 workflow 总体为 success 只要求构建、Smoke Tests、本地 HTTP 集成和打包步骤成功；在线 Steam / Supply Station 探测及人工 UGC 传输必须分别查看日志结果，不能从绿色徽标推断成功。
+- 手动 UGC 探针会优先尝试输入的 PublishedFileID；若 descriptor 不完整或超过 32 MiB，会扫描目录并最多检查 24 个候选条目，选取合规的小样本。故确认真实传输时必须查看日志中的最终 selected PublishedFileID 和 `LIVE SUPPLY STATION UGC TRANSFER SUCCESS`，不能把 workflow success 或默认输入 ID 本身当作目标条目已成功下载的证明。
+- 本批检查了本地 HTTP 测试服务器的 200 / 404 / 206、已知长度 / chunked 上限与慢速取消 fixture；没有发现新的服务器实现缺陷。Supply Station UGC / DIRECT 有 mock HTTP 端到端 handler 测试，但这些测试仍不替代实际 provider transfer 或 SwiftUI 真机交互。
+
+### 本批未发现新的应用代码缺陷
+
+本批重点检查 CI 触发/失败策略、命令行 Smoke Test 组织、测试服务器和当前状态文档。新增的应用功能缺陷暂未确认；此前列出的 P2 / P3 风险仍未修复，尤其是前置计划持久化错误未反馈、批量入队部分成功、启动恢复不可重试、整任务缺少绝对 deadline、文件发布非崩溃原子，以及版本选择 sheet 生命周期竞态。
+
+### 后续审查范围
+
+全量 PR 审查仍未完成。尚需完成所有剩余差异的跨模块复核，尤其是协议响应与错误分类、PICS depot 映射缺失边界、ZIP 导出取消 / crash 情况、直接下载与 Supply Station DIRECT 的边界、公共仓库敏感信息检查。PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不合并。
