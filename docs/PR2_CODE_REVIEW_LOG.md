@@ -435,3 +435,48 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - DIRECT 下载路径、PICS response identity binding 与 AppInfo KV 的资源上限复核通过静态检查；没有新增已观察到的实际用户故障。
 - 新增的 VBKV CRC32 缺口属于防御性容器完整性问题，优先级 P3；建议补校验和回归用例。
 - PR #2 继续保持 Draft / Open / Unmerged；未经用户明确授权不得合并。仅追加本日志；不改应用源代码、main、分支名、权限或可见性。
+
+
+## 2026-12-25 续审批次（九）
+
+### 审查基线与范围
+
+- PR #2 HEAD：427b4458534cf40fbf4364a786de2661bb186f10；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。本批写入前 PR 为 Draft / Open / Unmerged，GitHub 返回 mergeable=true。
+- 相对最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，9 个后续提交只改动 docs/PR2_CODE_REVIEW_LOG.md；应用源码未变化。
+- 本批只读审查 SteamContentDirectoryClient CDN 节点筛选、URL 生成、HTTP 重定向、Manifest / Chunk 请求、Steam CM CDN Auth Token 获取及日志脱敏、Keychain session vault、SteamPipe 文件校验。仅追加本日志，不修改应用源码、main、PR 状态或权限。
+
+### 新增发现
+
+#### P2（条件性安全风险 / 需要产品决策）— 公开 SteamPipe 下载在 HTTPS 失败后允许回退到明文 HTTP
+
+- SteamCDNServer.directRequestEndpoints() 对 https_support="optional" 返回 HTTPS 与 HTTP 两组候选；对缺失或未识别值走默认分支，只返回 HTTP。
+- manifestCandidateURLs() 在没有正数 Manifest Request Code、也没有 auth query 的公开路径中会产生 HTTPS + HTTP 候选；downloadManifestPayload() 逐个尝试，HTTPS 传输失败后会继续下一候选。chunkCandidateURLs() 对 optional 节点同样生成 HTTPS + HTTP，downloadChunkPayload() 也逐个尝试。对缺失 / 未识别 https_support 的节点则会直接走 HTTP。
+- 带 Manifest Request Code 或 CDN Auth Token 的 manifest URL 被限制为 HTTPS；chunk / manifest auth query 也只会放进 HTTPS URL；携带认证材料的重定向使用 sameOriginHTTPS。故本风险不是已观察到的令牌泄露，审查未发现 Steam 请求码或 CDN token 被发往 HTTP 的路径。
+- 风险在于公开内容真实性：manifest 没有经过密码学签名验证；chunk 的 Adler32 / SHA-1 与文件 SHA-1 检查依赖 manifest 内的元数据。如果在 HTTP 回退阶段遭遇能够篡改网络流量的中间人，其理论上可以同时替换公开 manifest 和对应 chunk 内容，使普通校验仍以被替换的 manifest 为基准而通过。目录响应来自 Steam HTTPS，只能保证候选主机列表的初始来源，不能保护后续 HTTP 内容连接。
+- 本项目有意保留 HTTP 兼容路径，且它不是偏离所有 Steam 客户端的独有行为：SteamKit 的内容服务器目录映射也把 https_support="mandatory" 以外的节点映射为 HTTP。参考：https://github.com/SteamRE/SteamKit/blob/master/SteamKit2/SteamKit2/Steam/WebAPI/ContentServerDirectoryService.cs；ValvePython 的 Steam CDN 实现也按该字段选择 HTTP / HTTPS：https://github.com/ValvePython/steam/blob/master/steam/client/cdn.py。
+- 定级为条件性 P2 安全风险，而不是已发生漏洞：需要攻击者处于可干预用户网络流量的位置，并且下载路径实际使用 HTTP（例如 HTTPS 不可用后的 fallback、或目录未提供可识别 HTTPS 支持信息）。未发现实际中间人篡改、恶意内容下载或用户数据泄露记录。
+- 建议产品层明确选择：若 iOS 下载默认以内容真实性优先，可禁用 HTTP 内容回退并对未知 https_support fail closed；若必须保留兼容性，则应在技术文档与用户可见风险说明中明确“公开内容 HTTP fallback 不提供传输真实性保证”，避免把 chunk checksum 当作来源认证。未经用户授权不改这一现有网络策略。
+
+### 安全控制复核：未发现新增缺陷
+
+- CDN 节点仅接受 CDN / SteamCache 类型、非代理节点、允许该 AppID 的记录；vHost 要求非空且不包含首尾空白。token 使用 vHost 作为请求绑定主机，不误用物理 host。
+- 公共 HTTPS 请求使用 preventHTTPSDowngrade；带 request code / token query 的 URL 使用 sameOriginHTTPS。带认证材料的重定向跨主机、降级至 HTTP 或包含 userinfo 均会被拒绝。
+- Steam CM CDN Auth Token 由正式 CM service method 获取；日志不写入 token 值。错误诊断只保留失败 host / port / scheme，日志脱敏器会将带 query 的 HTTP(S) URL 整体替换。Steam AccountSessionVault 在 remember=true 时写入 Keychain，并设置 WhenUnlockedThisDeviceOnly；remember=false 会清除 Keychain 项，但当前会话仍只缓存在内存中，符合“本次运行使用、不跨设备持久保存”的语义。
+- Manifest / Chunk HTTP 响应大小受上限控制；chunk 解码后有 Adler32 校验，文件组装过程也会检查 chunk 与文件内容摘要；输出路径检查和 staging / rollback 逻辑在之前批次已审查，本批未发现新问题。
+- 本批未发现授权 token 被记录进诊断日志、被写入下载任务持久化状态或被重定向带往其他 HTTPS 主机的新增问题。
+
+### 既有问题状态
+
+- P2：Supply Station UGC task-level redirect policy 未显式传入 same-origin 策略，仍未修复。
+- P2：Depot Key CM 目录失败缺少备用回退、上层吞并拒绝错误，仍未修复。
+- 本批新增 1 项条件性 P2：公开 SteamPipe 在 HTTPS 失败后回退 HTTP 的内容真实性风险；属于兼容性与安全性权衡，需产品决策。
+- P3：Steam Web API 详情 fallback 未核对返回 PublishedFileID，仍未修复。
+- P3：Manifest Signature 区段缺失 / 重复未校验，仍未修复。
+- P3：CM uint32 字段使用 truncating conversion，仍未修复。
+- P3：VBKV CRC32 未验证，仍未修复。
+
+### 本批结论
+
+- CDN token / request code 的发送范围和重定向限制通过静态检查；未发现认证材料泄露。
+- 公开内容的 HTTP fallback 是真实存在的条件性传输风险，且由现有测试明确覆盖；是否禁用属于产品安全策略选择，不应在本轮擅自改变。
+- 本批只追加审查日志；PR #2 保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
