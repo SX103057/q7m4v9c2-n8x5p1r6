@@ -1304,3 +1304,42 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 新增 1 项条件性 P3：PICS `missing_token` / `response_pending` 等 bool 字段使用 `== 1` 判断，异常非零编码可能被解释为 false，导致令牌需求标志失效或响应片段提前结束。
 - 本批为协议 schema、Protobuf 运行时语义、代码路径与自动化测试静态复核，没有运行 CI、模拟器或 iPad 实机测试；没有声称 Steam 真实发送过非规范 bool 值。
 - 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged。应用源码、main、分支名、仓库权限及可见性均未修改。
+
+
+## 2026-12-25 续审批次（二十七）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：c8202deb6584ffc9a5fd2ab86fbaa5ab214f869f；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 27 个提交、落后 0 个提交；差异文件只有本审查日志，应用源码未变化。
+- 本批只读审查 PICS Protobuf 字段 wire type 处理、CM heartbeat CMsgClientHeartBeat.send_reply schema、所有 Steam CM 接收循环中的 heartbeat 分支，以及对应 Smoke Test。仅追加本日志，不修改应用源码。
+
+### 新增发现
+
+#### P3 — Steam CM 心跳 send_reply 只在值恰好等于 1 时回复
+
+- Steam 协议 schema 将 CMsgClientHeartBeat.send_reply 定义为 optional bool，field number 1（SteamTracking Protobuf schema：https://github.com/SteamTracking/Protobufs/blob/master/steam/steammessages_clientserver_login.proto）。
+- Protobuf 官方 C# / Java 运行时的 bool 读取实现会将 varint 与 0 比较，任何非零值都读为 true（例如 CodedInputStream.readBool()：https://github.com/protocolbuffers/protobuf/blob/main/java/core/src/main/java/com/google/protobuf/CodedInputStream.java）。SteamKit 的生成式 Rust schema 同样将该字段读取为 bool。
+- 当前 SteamCMAnonymousClient.swift 的接收逻辑在多个路径中均用 SteamProtobufMessage.firstVarint(1, in: heartbeatFields) == 1 判断是否需要回包，至少包括 PICS PackageInfo / ProductInfo / AccessToken 等等待路径，以及匿名 / 已登录 CM 服务响应等待路径（约第 1030、1117、1185、1921、1978、2021 行）。
+- 因而，如果 heartbeat 消息的 send_reply 字段以非零但非 1 的 varint（例如 2）编码，标准 Protobuf 运行时会把它解释为 true，而当前代码不会发送 heartbeat reply。Steam CM 可能因此认为客户端未按要求回复，导致连接被关闭或当前 PICS / CM 请求超时。这是异常 / 非规范 bool 编码下的条件性连接可用性风险；没有证据证明 Steam 实际发送过此种编码，也没有观察到因该问题导致的真实掉线。
+- 建议：对 send_reply 与第 26 轮 PICS missing_token / response_pending 采用一致策略：要么验证值只能为 0 / 1，其他值明确拒绝并记录协议异常；要么按 Protobuf 运行时非零即真规则处理。不能在所有接收路径中默默把 2 当成 false。可抽取统一的 heartbeat 解析 helper，减少多处判断发生漂移。
+- 当前 Smoke Test 中 testSteamDepotKeyRequestPacket 附近只检查客户端构造的 heartbeat reply packet 及其 send_reply=0；没有测试收到 server heartbeat send_reply=1 时会发 reply，也没有覆盖非零非 1 值。该覆盖缺口意味着现有测试不能防止上述回归。
+- 本项与 Round 26 的 PICS bool 解析问题属于同一类底层判断模式，但涉及不同协议消息与不同运行效果：Round 26 影响 PICS 授权标志 / 分片结束判断；本项影响 Steam CM 心跳应答和长连接维持。为避免同一根因被泛化重复，本轮只将心跳消息的连接影响单独列为相关 P3，不另行重复计算 PICS 字段缺陷。
+
+### PICS wire type 复核
+
+- Protobuf 解码器按 wire type 读取并构造字段值；PICS 解析器遇到预期嵌套消息字段但 wire type 不是 length-delimited 时跳过该字段，varint accessor 遇到相同 field number 但其他 wire type 时不返回值。该行为与 Protobuf 对不匹配 wire type 按未知字段跳过、使用字段默认值的兼容处理一致；本轮未将其单独列为缺陷。
+- PICS 的 missing_token / response_pending 若以合法 varint wire type 但非标准布尔值（例如 2）出现时被静默解释为 false，已经由 Round 26 的 bool 语义问题覆盖，本轮不重复登记。
+- unknown_appids / unknown_packageids 通过 allVarints() 同时支持 unpacked varint 与 packed length-delimited 编码；遇到不支持的 wire type 会抛 malformedProtobuf。本轮未发现新的 packed/unpacked 解析问题。
+- AccessToken 的 denied 列表继续单独解析；本轮没有发现 wrong-wire field 能让明确出现在 denied 列表中的目标 AppID 绕过调用方的 denied 检查。
+
+### 测试与执行边界
+
+- 检查了 Smoke Test 的 heartbeat packet fixture：测试覆盖客户端发出 reply packet 的构造，并确认字段值为 0；未发现针对服务端 send_reply 入站分支的确定性测试。
+- 本批为协议 schema、解析器和接收循环静态复核，没有执行 CI、模拟器或 iPad 实机测试；没有声称 Steam 真实发送过非规范 heartbeat bool。
+- 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged。应用源码、main、分支名、仓库权限及可见性均未修改。
+
+### 本批结论
+
+- 新增 1 项条件性 P3：Steam CM heartbeat 的 send_reply 在多个接收路径中只按 == 1 判断，非零非 1 的 bool 编码会漏发心跳回复。
+- PICS 字段 wire type 兼容处理本身未发现新的独立缺陷；Round 26 的 PICS bool 错误解释继续保持原登记，不重复增加条目。
