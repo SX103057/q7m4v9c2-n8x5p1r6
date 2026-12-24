@@ -1469,3 +1469,41 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 本批检查了 Swift 调用链、消息构造分支、现有 QR Smoke Test 与 SteamKit 参考实现；没有运行 CI、模拟器或 iPad 实机测试，也没有发送真实 QR 登录请求。
 - 本轮新增 1 项 P2：QR BeginAuth / PollAuth 的 nonAuthenticated 标记在 CM 候选循环中丢失，导致预登录认证请求走普通匿名登录后的 Client EMsg。
 - 本轮没有修改应用代码、测试、工作流、权限或其他文档；只追加本审查日志。PR #2 继续保持 Draft / Open / Unmerged，main、分支名、仓库权限与可见性均未修改。
+
+
+## 2026-12-25 续审批次（三十一）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：e51ebad7e3f6ed1f6d561f20d763f234cff2e65c；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 31 个提交、落后 0 个提交；差异文件仍只有审查日志，应用源码未变化。
+- 本批只读检查 SteamPipe 的 Manifest/CDN 访问、CDN AuthToken 获取与有效期处理、Depot Key 请求和 SteamPipe chunk / 文件写入取消路径，以及相关 Smoke Test。仅追加本日志，不修改应用源码。
+
+### 新增发现
+
+#### P2 — Steam CDN AuthToken 未按 Depot / CDN 主机复用，每个受保护 chunk 都可能重新建立 CM 会话
+
+- SteamCMAnonymousClient.requestCDNAuthToken(appID:depotID:hostName:) 解析响应中的 token 与 expiration_time，返回 SteamCMCDNAuthToken(query:expirationEpochSeconds:)（约第 1222–1249 行）。该结构同时承载令牌查询串和过期时间。
+- SteamContentDirectoryClient.downloadAndSaveDepot() 创建的 CDN auth provider 每次调用都会重新执行 cmClient.requestCDNAuthToken(...)，随后只返回 token.query；expirationEpochSeconds 被丢弃。没有把 token 缓存到整个 SteamPipe 下载作用域。
+- 更关键的是，downloadAndSaveDepot() 通过 fetchChunk 闭包逐个处理 manifest.uniqueChunks；每次调用都会重新进入 downloadChunkPayload()。该方法内的 authTokenRequested 是单次 chunk 调用中的局部变量（约第 614–616 行），在当前 CDN host 首次返回 401/403 时请求一次 AuthToken；方法返回后该状态及拿到的 token 均不保留。下一个 chunk 又从无 token 的 URL 开始请求；若同一 host 仍要求 token，就会再次产生一次 401/403 和一次完整的 CM service-method 请求。
+- 每次 requestCDNAuthToken() 会经过 performServiceMethod() 的 CM 连接流程；在 accountSession 模式下需要重新建立 WebSocket 并执行 token-based LogOn。因此当同一个受保护 CDN 主机被用于大量 chunk 时，现有实现可能为每个 chunk 重复执行一次 CM 连接、登录与 AuthToken 请求，而不是复用同一 Depot / host 的有效令牌。
+- DoctorMcKay/node-steam-user 的 Steam CDN Client 文档明确说明：AuthToken 是针对特定 Depot 与 content server hostname 请求的，一个 Depot / content server 组合使用一个 token，并在 token 过期或 SteamUser 断开前缓存在内存中；文档也说明响应包含过期时间（https://github.com/DoctorMcKay/node-steam-user/wiki/Steam-CDN-Client）。DepotDownloader 当前实现亦以 (depotID, server.Host) 作为 CDNAuthTokens 的组合键（https://github.com/SteamRE/DepotDownloader/blob/master/DepotDownloader/Steam3Session.cs）。
+- 影响是条件性的：只有 CDN 未带授权信息请求返回 401/403、且该 host/depot 确实需要 AuthToken 时才触发；文档指出 token 也可能为空，因此不能推断所有 SteamPipe 下载都会重复获取。对确实需要令牌且 chunk 数量较大的 Mod，重复未授权探测与 CM 登录请求会显著增加网络往返和 CM 负载，拉长下载时间并提高遇到超时/请求限制的风险。本轮没有观察到 Steam 实际限流或真实下载因此失败，不作此类实测结论。
+- testCDNAuthQueryPreserved() 只验证 CDN AuthToken query 在 Manifest URL 中的保留与 vhost host 选择，不测试 token expiry、跨 chunk 复用或重新授权；Smoke Test 中没有覆盖多个 chunk 共享同一 host/depot token 的 mock-CM / HTTP 集成测试。可选 live probe 仅请求一个 Manifest 和一个样本 chunk，不能验证长序列缓存行为。
+- 建议：在单次 downloadAndSaveDepot() 的下载作用域中建立内存 token provider，按经过验证的 (appID, depotID, vhost) 或协议确认的 (depotID, vhost) 缓存令牌及 expiration_time，并预留过期安全窗口；同一 host 的后续 chunk 在令牌有效时直接复用。遇到带 token 请求仍返回 401/403 时，只让该缓存项失效并在受控次数内刷新。并发请求应合并同一 key 的 refresh；令牌只留在内存中，不写入任务记录或诊断日志。测试需覆盖同 host 多 chunk 只请求一次、不同 host 分别取 token、过期刷新、token 认证失败后失效刷新，以及取消时不留下未完成刷新任务。
+
+### Depot Key 与取消路径复核
+
+- 既有 P2 仍然存在：requestDepotDecryptionKey() 单独加载 CM directory，目录失败或为空时没有与通用 CM service method 相同的 last-resort CM fallback；下载上层又把除取消之外的 Depot Key 错误宽泛转换成 depotKey=nil，可能丢失 Steam EResult / 原始传输原因。本轮确认该问题仍存在，不重复登记。
+- Depot Key、Manifest Request Code 与 CDN AuthToken 均继续使用下载器当前 CM client；未发现请求中途切换 Steam 账号会话的新增路径。Manifest 与带 token 的 chunk URL 继续限定 HTTPS 和同源 HTTPS 跳转；令牌 query 未被写入诊断日志。
+- SteamPipe chunk 下载循环在每个 chunk 前后检查 Task cancellation；CDN AuthToken provider 和 fetchChunk 闭包在调用前也检查取消。CM WebSocket service 请求使用 cancellation handler 关闭 socket / URLSession。
+- persistDepotPayload() 为 decoded chunk store 设置 defer 清理；文件写入把 cancellationCheck 传入 SteamDepotFileWriter.writeAll()，writeAllEntries() 在 staging / commit 环节检查取消，并在抛错时删除 staging、回滚本次已发布文件和新建目录。testTransactionalDepotWriter() 有取消注入 fixture，确认取消后输出目录为空；testDiskBackedDepotWriter() 覆盖磁盘写入及失败清理。
+- DownloadTaskExecutor 在 SteamPipe 下载失败 / 取消时会尝试移除仍为空的任务输出目录；UI 将取消的运行任务更新为 cancelled 并让队列继续。没有发现由当前可见代码路径导致的新临时 chunk 残留或取消后继续处理下一个 chunk 的缺陷。
+- 覆盖边界：现有取消 fixture 测的是 writer 回滚行为；Supply Station 有在途 chunk 请求取消集成测试，但没有一条真实 SteamPipe mock-CM + HTTP 流程来验证下载中断、CM AuthToken refresh 中断和输出目录清理的端到端组合。本轮只确认静态取消链与 writer 测试，不声称真实 SteamPipe 实机取消通过。
+
+### 测试与执行边界
+
+- 本批为 Swift 调用链、测试 fixture 与 Steam CDN 参考实现的静态对照；没有执行 CI、模拟器或 iPad 实机测试。
+- 本轮新增 1 项条件性 P2：受保护 CDN host 上的 SteamPipe chunk 未复用仍有效的 AuthToken，可能为每个 chunk 重复执行完整 CM AuthToken 请求。
+- 本轮未新增 Depot Key 授权绕过、取消清理或临时文件残留缺陷；此前已登记的 Depot Key fallback / 错误吞并 P2 继续存在。
+- 本轮仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged。应用代码、测试、工作流、main、分支名、仓库权限和可见性均未修改。
