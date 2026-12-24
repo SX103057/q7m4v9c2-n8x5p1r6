@@ -1037,3 +1037,52 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - Steam CM 的 packet / protobuf 字节与帧边界、PICS 请求关联和 AppInfo / PackageInfo 的 requested-ID 过滤已有多层保护；本轮未发现新的请求串线或授权绕过。
 - 新增问题集中在解析器“资源预算”和“结果条目与查询目标身份绑定”两处：均为条件性防御性问题，未观察到真实线上事件。
 - 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
+
+
+## 2026-12-25 续审批次（二十）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：`355fc94391e4c8926c7d5cdce903d7c4e32faa66`；base/main：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。写入前 PR 为 Draft / Open / Unmerged，GitHub 返回 mergeable=true。
+- 对照最后一次应用代码测试基线 `0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9`，写入前分支领先 20 个提交、落后 0 个提交；差异仍只有本审查日志，应用源码未变化。
+- 本批只读检查 Supply Station catalog / 单项详情解析、目录列表 SwiftUI Identifiable 使用、descriptor / CDN token 校验、UGC CDN 授权刷新与相关 Smoke Tests。重点核对同一条目 ID 的唯一性与 token expiry 解释是否一致。仅追加本日志，不修改应用源码。
+
+### 新增发现
+
+#### P3 — Supply Station catalog 不检查 PublishedFileID 重复，可能向 SwiftUI 列表提供重复 Identifiable ID
+
+- `SupplyStationCatalogItem.id` 直接返回 `publishedFileID`；`SupplyStationCatalogPage.parse()` 对服务端 `items` 数组逐项调用 `SupplyStationCatalogItem.parse()` 后使用 `compactMap`，没有记录已出现的 PublishedFileID，也没有拒绝或合并重复项。
+- `ContentView.supplyStationResultsSection` 直接使用 `ForEach(supplyStationItems)` 展示目录结果。因此，同一响应若两次返回同一个 PublishedFileID，就会让两个列表元素拥有相同 Identifiable ID；若两条记录字段不同，还会使 UI diffing 无法稳定区分哪一条数据更新，可能表现为行状态错配、重复行刷新异常或其中一行未按预期更新。
+- 当前目录请求会传入 expectedAppID，解析器会过滤 AppID 不匹配或 ID 非法的条目；单项详情还会再次核对 appID 与 PublishedFileID。因此，本项不表示已有跨 AppID 下载串线，只是目录集合缺少同一 AppID 下的 ID 唯一性检查。
+- 当前没有真实 Supply Station catalog 响应重复 PublishedFileID 的记录，也没有在设备上复现 SwiftUI diffing 异常。定级 P3，属于畸形目录响应的 UI identity 防御缺口。
+- 建议：在 `SupplyStationCatalogPage.parse()` 中建立本页 PublishedFileID 集合。重复 ID 的完全相同记录可明确去重；若同 ID 的标题、预览或其他业务字段冲突，应拒绝整页或拒绝冲突项并记录安全的诊断。测试覆盖完全重复与冲突重复两种 fixture。
+
+#### P3 — CDN token 查询串允许重复 expiration_time，客户端缓存有效期可能与 CDN 解释不一致
+
+- `SupplyStationEndpoint.validationResult()` 会校验 query 的基本 URL 编码、换行和 fragment，但不限制同名 query key 的重复次数。
+- `SupplyStationToken.validated()` 使用 `queryItems?.first(where: { $0.name == "expiration_time" })` 读取第一个 expiration_time，校验该值为正格式的 Int64 且晚于当前时间；随后把完整、未经规范化的原始 query 原样保存在 `ValidatedSupplyStationToken.query` 中。
+- `SupplyStationDownloadSession` 使用这个由第一个 expiration_time 得出的 `expiresAt` 决定是否复用缓存 token，但发往 CDN 的请求会携带原始完整 query。若异常 token query 含有两个不同的 expiration_time，客户端按第一个值判断缓存有效期，而 CDN 或其前置代理可能按另一个重复值解释、拒绝或判定授权过期，造成不必要的 401/403、重复刷新或下载失败。
+- 该问题不会让客户端绕过 CDN 对签名授权的验证；风险是授权有效期解析不一致导致的可用性问题。本轮没有观察到真实 token 含重复键或对应 401/403，定级 P3。
+- 建议：解析 token query 后要求 expiration_time 恰好出现一次；如协议明确允许重复值，则至少要求所有同名值完全一致，并确保服务端与客户端采用相同规则。测试覆盖单个有效值、完全重复值、冲突重复值和首值有效但后值过期的情况。
+
+### 既有路径复核
+
+- Supply Station catalog fetch 会把请求 AppID 作为 expectedAppID 传入 parser；每条有效 catalog item 必须有可解析 AppID 且与请求相同。单项详情还核对响应 AppID 和 PublishedFileID。
+- Supply Station 下载任务执行前会验证 source、AppID、PublishedFileID 及 sourceItemID 一致；descriptor 的 appID / publishedFileID 必须与任务请求严格相同。
+- UGC descriptor 要求正数 manifest/depot/requestCode、32-byte depot key 和至少一个有效 HTTPS endpoint；DIRECT descriptor 要求 HTTPS URL。
+- CDN token 的 normalized origin 必须与正在访问的 endpoint origin 相同；CDN 下载会按 descriptor/ token 的绝对 expiry 与 safety window 决定刷新，授权失败后只进行有界重试和一次 descriptor refresh。
+- Supply Station catalog 的 preview/image URL 限定 HTTPS；其 workshopURL 只作为解析模型字段，当前查看与下载流程不以该字段作为授权 URL；下载路径使用独立 descriptor。
+- 没有发现 Supply Station 单项详情绕过 AppID / PublishedFileID 校验、将目录 preview 来源混作下载授权，或将 CDN token 绑定到不同 endpoint origin 的新路径。
+
+### 测试覆盖核对
+
+- `testSupplyStationCatalogPageParsing` 覆盖了合法 ID、错误 AppID、非法 PublishedFileID、HTTPS 图片筛选和下一页标志；没有构造同页重复 PublishedFileID。
+- `testSupplyStationTokenIntegerExpiry` 覆盖小数 expiration_time 与超过 Int64 范围的值；token fixture 均只有一个 expiration_time，没有重复同名参数测试。
+- UGC handler / session mock tests 覆盖 token 过期后刷新、descriptor 内容变化保护、取消和传输失败清理；没有覆盖重复 expiration_time 导致的客户端 / CDN 解析分歧。
+- 本轮为静态代码与测试覆盖核对，没有执行 CI、模拟器或 iPad 实机测试；没有声称已观察到真实目录重复条目或 token 解析故障。
+
+### 本批结论
+
+- Supply Station 的主要下载身份绑定、详情二次核验、descriptor 内容身份固定、CDN origin 绑定与授权刷新流程总体具备保护；本轮未发现身份校验被绕过。
+- 新增两项条件性 P3：catalog 列表缺少 PublishedFileID 唯一性保证；CDN token query 允许重复 expiration_time，客户端与服务端可能对缓存有效期产生不同解释。
+- 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
