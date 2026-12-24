@@ -343,3 +343,52 @@ Apple 的 URLSession 文档说明，`bytes(for:delegate:)` 的 `delegate` 参数
 - 两个 P2 的生产代码差异均再次确认；同时确认现有测试覆盖的是代理策略单元或普通 UGC 请求流程，并没有验证最关键的 Supply Station 真实重定向调用链，也没有完整的 Depot Key mock CM 行为测试。
 - 本批未新增应用代码缺陷分类；Round 5 的 P3（Steam Web API 详情回退缺少响应 PublishedFileID 与请求 ID 比对）仍未修复，仍没有真实错配证据。
 - PR #2 保持 Draft / Open / Unmerged；未经用户明确授权不合并。下一轮继续审查未覆盖的协议响应校验、下载写入边界与剩余 PR diff；所有代码改动仍须由用户明确授权后另行处理。
+
+
+## 2026-12-25 续审批次（七）
+
+### 审查基线与范围
+
+- PR #2 HEAD：6d984659d0c4582112a5c6efb2c869a15aaffe3c；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。本批开始时 PR 为 Draft / Open / Unmerged，GitHub 返回 mergeable=true。
+- 对比最近一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9 与当前分支，7 个后续提交均只涉及 docs/PR2_CODE_REVIEW_LOG.md；未发现新增应用代码提交。
+- 本批只读审查 SteamDepotManifestParser、SteamDepotManifestArchive、SteamDepotFileWriter、SteamDepotFileAssembler、SteamCMPacketCodec、SteamProtobufMessage、SteamCMPublishedFileDetailsParser、SteamWorkshopClient 及对应 Smoke Tests。仅追加审查日志，不更改应用代码、main、PR 状态、分支名或仓库权限。
+
+### 新增发现
+
+#### P3 — Steam Depot Manifest 解析器未要求 Signature 区段存在
+
+SteamDepotManifestParser.parse() 对 Payload 和 Metadata 设有重复区段检查，并在结尾要求二者存在；对 Signature 区段则只读取长度并丢弃内容，没有记录是否出现。因此一个带有效 Payload、Metadata、End marker、但完全没有 Signature magic 的容器仍可能通过当前解析器。重复 Signature 区段也不会作为结构错误被拒绝。
+
+对照 SteamKit 的 DepotManifest 解析器：它将 ContentManifestSignature 作为一个单独 section 解析，并在解析结束时要求 payload、metadata、signature 三者均非 nil；SteamKit 的 Serialize 实现即使写空签名，也仍写入 Signature magic + 0 长度区段。参考：
+- https://github.com/SteamRE/SteamKit/blob/master/SteamKit2/SteamKit2/Types/DepotManifest.cs （InternalDeserialize 中要求三个 section 对象存在；Serialize 中写入空 signature section）。
+- 当前测试 testValidManifestAndUnknownFields 和 Supply Station 合成 Manifest 都带有 Signature 区段；未发现针对缺失 Signature 区段的拒绝测试。
+
+**限定：**这里确认的是容器结构校验不完整，不是发现了签名伪造或真实完整性绕过。参考 SteamKit 的这段反序列化代码本身也只检查 Signature section 对象存在，并没有在该解析函数内执行密码学签名验证；因此本批不把“当前 parser 未进行 cryptographic signature verification”单独列成漏洞，也不推断该签名区段应在本地以何种算法验证。
+
+建议：增加 hasSignatureSection 标志；无论 signature payload 是否为空，都要求恰好出现一个 Signature 区段；增加缺失区段与重复区段测试。若未来要实现签名验证，应先确认 Steam 正式签名算法、签名覆盖数据与信任根，再单独设计，不要自行猜测。
+
+#### P3 — Steam CM 的 uint32 字段使用截断转换，超范围 varint 会回绕成另一个合法 ID
+
+SteamCMProtocol.swift 的 SteamCMPublishedFileDetailsParser 将 consumer_app_id 字段（protobuf schema 定义为 optional uint32）直接用 UInt32(truncatingIfNeeded:) 转换。SteamProtobufMessage.decode() 对通用 varint 的解析结果保留为 UInt64；因此一个超过 UInt32.max 的值不会被拒绝，而是截掉高位后变成另一项 UInt32。
+
+此字段随后被 SteamWorkshopClient.fetchDetails() 用作 consumerAppID；SteamPipe 执行器会使用它请求 Workshop depot AppInfo，并作为下载请求的 AppID。异常返回值可能因此被误解释为另一款游戏的 AppID。Steam Depot Key 响应中的 depot ID 也存在相同转换方式（UInt32(truncatingIfNeeded:)），随后与请求 depotID 比较；对超范围的协议值应拒绝，而不应先截断再比较。
+
+Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint32，参考：
+- https://docs.rs/crate/steamkit-protos/latest/source/protobufs/artifact/steammessages_publishedfile.steamworkssdk.proto （PublishedFileDetails.consumer_appid 字段）。
+- 当前 testSteamCMPublishedFileDetailsParser 只测试正常范围的 AppID（2868840），没有超范围 varint 回绕用例；没有发现现有实时响应发生过此问题。
+
+建议：给所有协议声明为 uint32 的字段提供 checked conversion（原始值必须 <= UInt32.max）；对超范围值抛 malformedProtobuf，而不是截断。优先覆盖 consumer_app_id、Depot Key response depot ID、CM message header 的 clientSessionID，并在相关 parser / response 测试中加入 UInt32.max + 1 与可回绕成有效 ID 的 fixture。
+
+### 本轮排除项与未发现项
+
+- Manifest 容器层限制各 section 64 MiB、要求 End marker、拒绝未知 section magic、重复 Payload/Metadata 和 End marker 后尾随数据；protobuf reader 限制 varint 长度、wire type、length-delimited 范围。未发现整数偏移越界或明显的无界解压路径。
+- ZIP Manifest archive parser 限制单个条目、拒绝 ZIP64 / multi-disk / 加密 entry，限制压缩及解压尺寸，检查 local 与 central 文件名/压缩方法，并验证解压后长度与 CRC32。其结果只返回内存 Data，不把 ZIP entry path 直接写入文件系统。
+- Manifest 文件写入会校验路径、拒绝 symlink entry，检查文件路径与目录冲突、重复普通文件路径、目标路径已存在；采用暂存后逐文件发布，抛错时回滚本次已发布文件；文件内容按 chunk Adler32 和可用时 SHA-1 校验。此前已记录的进程强制退出 / 断电非原子窗口仍然存在，本批没有新的进程崩溃实测。
+- Apple FileManager 文档说明 attributesOfItem(atPath:) 返回对象自身属性，若对象是符号链接，type 会为 typeSymbolicLink；因此当前 ensureDirectory() 检查 typeDirectory 会拒绝已存在的符号链接。没有把此处错误判为“自动跟随 symlink”的漏洞。官方说明：https://developer.apple.com/documentation/foundation/filemanager/attributesofitem%28atpath%3A%29
+- Steam CM packet 与 multi 解包设有 16 MiB packet、1 MiB header、256 nested packet 限制，并验证 length prefix、wire type 与 frame 边界。本轮没有确认新的 CM packet 越界缺陷。
+
+### 本批结论
+
+- 新增两个 P3：Manifest 缺少 Signature section 仍可通过结构解析；CM 声明为 uint32 的字段在部分位置使用截断转换，异常大值可能回绕成另一个 ID。两者均为静态输入校验风险，没有观察到真实线上坏响应。
+- 前几轮已登记的 P2（Supply Station UGC redirect policy、Steam Depot Key fallback / error swallowing）仍未修复；Round 5 P3（Steam Web API 详情 fallback 缺少响应 PublishedFileID 比对）仍未修复。
+- 本批没有改应用代码。PR #2 继续保持 Draft / Open / Unmerged；未经用户明确授权不合并。后续继续检查剩余调用链与回归覆盖，不能把 CI 通过等同于所有异常协议输入均已安全处理。
