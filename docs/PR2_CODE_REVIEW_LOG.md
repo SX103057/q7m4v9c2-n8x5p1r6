@@ -1507,3 +1507,45 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 本轮新增 1 项条件性 P2：受保护 CDN host 上的 SteamPipe chunk 未复用仍有效的 AuthToken，可能为每个 chunk 重复执行完整 CM AuthToken 请求。
 - 本轮未新增 Depot Key 授权绕过、取消清理或临时文件残留缺陷；此前已登记的 Depot Key fallback / 错误吞并 P2 继续存在。
 - 本轮仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged。应用代码、测试、工作流、main、分支名、仓库权限和可见性均未修改。
+
+
+## 2026-12-25 续审批次（三十二）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：7a99e060de285d035cafdab2267e6d5c5566086a；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 32 个提交、落后 0 个提交；差异文件仍只有审查日志，应用源码未变化。
+- 本批只读复核 Steam Depot Manifest 的 chunk 元数据、chunk 解码与 Adler32 / 文件 SHA-1 验证，以及 CDN 返回 HTTP 2xx 后的 payload 验证、候选主机切换和 Smoke Test 覆盖。仅追加本日志，不修改应用源码。
+
+### 完整性与元数据校验复核
+
+- SteamDepotManifestParser.parseChunk() 要求 chunk SHA-1 identifier 为 20 bytes、checksum / offset 存在、originalLength 与 compressedLength 均为正值；parseFile() 检查每个 chunk 的 offset + uncompressedLength 不溢出且不超出文件范围。
+- SteamDepotFileAssembler 与磁盘 writer 按 offset 排序，要求 chunk ranges 从零开始连续且无 gap / overlap；每块验证解压长度与 Adler32，文件完成后在 contentSHA1 非空时验证整文件 SHA-1。
+- SteamDepotChunkProcessor.decode() 对 VZip / VZstd 检查解压长度及容器 CRC，对所有格式检查解压后长度和 Adler32。官方 SteamKit DepotChunk.Process() 同样执行解压长度和 Adler32 校验；SteamKit 将 ChunkID 定义为 SHA-1 chunk identifier，但其当前处理函数并未将 SHA-1 再作为额外解压后校验。因此本批没有把“没有额外计算 ChunkID SHA-1”单独登记为缺陷，以免把非强制的额外防御措施误判为协议要求（参考：https://github.com/SteamRE/SteamKit/blob/master/SteamKit2/Steam/CDN/DepotChunk.cs；SteamKit manifest ChunkData 定义：https://github.com/SteamRE/SteamKit/blob/master/SteamKit2/SteamKit2/Types/DepotManifest.cs）。
+- contentSHA1 被解析器允许为空；当它为空时最终 writer 会跳过整文件 SHA-1，但 chunk 的解压长度与 Adler32 仍会验证。该行为与 parser / writer 现有显式兼容逻辑一致。本批没有找到证据证明所有真实 Steam manifest 的 regular file 都必须包含非空 sha_content，所以没有据此另立缺陷。
+- 已登记的 Manifest Signature section 缺失 / 重复不校验、公开 HTTP fallback 的 manifest authenticity 风险，以及 Adler32 / 文件摘要的既有验证边界仍然存在；本轮没有重复登记这些问题。
+
+### 新增发现
+
+#### P3 — CDN 返回 HTTP 2xx 后，后续 Manifest / chunk 内容校验失败不会触发备用 CDN 节点
+
+- downloadManifestPayload() 在任一 CDN 候选返回 HTTP 2xx 时立即返回 Data（约第 483–489 行）；ZIP 解包、Manifest protobuf 解析以及 depotID / manifestID 核验发生在后续 persistDepotPayload()（约第 1056–1081 行），已经离开原本遍历 CDN 候选的循环。若一个 CDN 节点返回 HTTP 200 但内容损坏 / 截断 / 不是有效 Manifest，解析错误会直接终止任务，不会尝试后续节点。
+- downloadChunkPayload() 也在任一 CDN 候选返回 HTTP 2xx 时立即返回原始 chunk bytes（约第 636–642 行）。chunk 的 AES / 压缩格式识别、解压长度与 Adler32 校验是在 persistDepotPayload() 的外层循环中随后执行（约第 1161–1173 行）。如果第一个节点返回 HTTP 200 但 payload 无法解密、解压或 Adler32 不匹配，异常会直接退出整个 depot 下载，不会回到 downloadChunkPayload() 的下一个 CDN server。
+- 因此，现有“多 CDN 候选”只覆盖连接错误、HTTP 非成功状态及传输异常；它没有覆盖“HTTP 成功但内容验证失败”这一类 CDN 节点故障。只要目录中后续存在健康节点，当前任务仍可能因前一个节点交付损坏的 2xx 内容而失败，用户只能重试整项任务。
+- 这属于条件性可用性问题：需要先发生 CDN 节点返回损坏 / 不完整但仍以 2xx 结束的响应；本轮没有观察到真实 Steam CDN 节点返回此类数据，也没有声称已有用户下载因此失败。定级 P3。
+- 参考实现 iunius612/StS2-Launcher_Mod_Manager 的 chunk 下载循环会在 DownloadDepotChunkAsync 后检查 chunk hash，并在异常 / mismatch 时继续尝试下一个 server（其实现还会检查 SHA-1 chunk identifier；此处仅作为 retry/failover 行为对照，不据此主张 SteamKit 协议必须额外验证 chunk SHA-1）：https://github.com/iunius612/StS2-Launcher_Mod_Manager/blob/main/src/STS2Mobile/Steam/DepotDownloader.cs。SteamKit 的 DownloadDepotChunkAsync 负责验证 HTTP Content-Length / 实际传输长度并执行 chunk 解密 / 解压处理；调用方可捕获处理错误并决定是否切换节点：https://github.com/SteamRE/SteamKit/blob/master/SteamKit2/SteamKit2/Steam/CDN/Client.cs。
+- 建议：将每个候选主机的“下载 + 内容验证”作为同一有界 attempt；Manifest 需在候选节点 attempt 内完成 archive 解包、解析并核对 depotID / manifestID；chunk 需在候选节点 attempt 内完成解密、解压、预期长度与 Adler32 校验。只有该节点内容校验失败时，才记录该节点失败并尝试后续候选；用户取消、明确授权拒绝、超大响应和本地存储错误应继续按原语义终止，不可借此绕过 Steam 授权限制。增加 Mock HTTP 测试：第一节点 HTTP 200 返回损坏 payload、第二节点返回有效 payload 时应成功；若所有节点损坏则报告聚合错误；取消时不得启动后续节点。
+
+### 测试覆盖核对
+
+- testRawChunkDecodeAndChecksum() 覆盖 raw chunk、带 depotKey 的 raw chunk、未知 / 加密样式 payload 拒绝和 Adler32 不匹配拒绝。
+- testFileAssemblyAndSHA1() / testFileAssemblyRejectsInvalidChunks() 覆盖 chunk 排序、Adler32、range gap 与文件 SHA-1；VZip / VZstd fixtures 覆盖正常解压、错误长度、CRC / 格式损坏。
+- testCDNAuthQueryPreserved() 与 testSteamCDNRedirectHandling() 覆盖 URL 生成和 redirect policy；Steam live probe 只下载单个 Manifest 与一个样本 chunk。没有找到实际 Steam CDN downloader 的 Mock HTTP 集成测试覆盖“HTTP 200 + 内容校验失败 + 下一 CDN host 成功”。
+- 这些是源码与现有测试覆盖的静态检查；本批没有运行 CI、模拟器或 iPad 实机测试。
+
+### 本批结论
+
+- 本轮新增 1 项条件性 P3：Manifest / chunk 的内容校验发生在 CDN candidate loop 之外，HTTP 200 损坏响应不会触发备用节点。
+- 本轮没有把 ChunkID SHA-1 的额外计算误列为协议必需项；offset、length、Adler32、文件 SHA-1、VZip / VZstd CRC 与写入回滚已有明确的校验边界。
+- 既有 Depot Key fallback / 错误吞并 P2、CDN AuthToken 跨 chunk 未复用 P2、Manifest Signature section 校验 P3 和 HTTP fallback 完整性 P2 仍按先前条目跟踪，不重复计数。
+- 本轮仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged。应用代码、测试、工作流、main、分支名、仓库权限和可见性均未修改。
