@@ -180,3 +180,47 @@ Apple 的 URLSession 文档说明，`bytes(for:delegate:)` 的 `delegate` 参数
 ### 后续审查范围
 
 全量审查仍未结束。还需继续完成剩余差异的协议字段/错误分类、PICS depot 映射与下载执行链交叉核对、工程配置与所有文档的时间边界检查。PR #2 继续保持 Draft / Open / Unmerged；未经用户明确授权不合并。
+
+
+## 2026-12-24 续审批次（三）
+
+### 审查基线
+
+- PR #2 当前分支在本批开始时 HEAD：`32591272d7d1d6f0f11bd5f4dc7d11a93cdec5f5`；状态仍为 Draft / Open / Unmerged，base/main 为 `f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。
+- 对比 `0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9` 到此前文档 HEAD `d18c2ef8cb5e9c99461c62863403d2dc1c6e4210`，GitHub Compare 显示只有审查记录文档变化；`d18c2ef8` 到 `32591272` 也只有 `docs/PR2_CODE_REVIEW_LOG.md` 变化。故本批审查的应用代码与最近一次 CI #681 所验证的应用代码基线一致，未发现其后追加的未审查应用代码提交。
+- 本批继续只读检查 PICS、Manifest Request Code、Depot Key、Manifest 解密和任务错误分类。未改应用代码或 main。
+
+### 已确认风险的进一步定位
+
+#### P2 — Depot Key 请求缺少 CM 备用节点回退，且明确失败原因被上层吞并
+
+1. `requestManifestRequestCode()` 使用通用 `performServiceMethod()`。该通用方法在 CM directory 不可用时会尝试 `lastResortCMServers`。
+2. `requestDepotDecryptionKey()` 却直接执行 `loadCMServers()`，若 CM directory 请求失败即退出，没有同样的备用节点路径。即使前一步已成功获取 Manifest Request Code，也可能在 Depot Key 阶段因为目录 API 暂时不可用而失败。
+3. Depot Key 请求若收到 Steam 明确拒绝，会抛出 `.depotKeyRejected(result)`。但 `SteamContentDirectoryClient.downloadAndSaveDepot()` 使用宽泛 `catch` 将所有 Depot Key 错误转换为 `depotKey = nil`，并继续处理 Manifest。
+4. 如果文件名加密，`preparingForDownload(depotKey: nil)` 最终会报“manifest filenames are encrypted but the depot key is unavailable”；如果文件名未加密但 chunk 本身加密，chunk decoder 会报“chunk is encrypted or has an unsupported format, but no depot key was provided”。这两条都没有保留原始 Steam `EResult` / 传输失败原因。
+5. 当前 UI 仅把 Manifest Request Code 方法返回的精确 AccessDenied（EResult 15）映射为 `steamAuthorizationDenied`；Depot Key 的 `.depotKeyRejected(15)` 不会进入该分类。现有 Smoke Tests 覆盖 Manifest Request Code AccessDenied 分类，但没有覆盖 Depot Key 目录故障备用节点、Depot Key AccessDenied 向 UI 传播的独立回归测试。当前只有可选实时诊断探针会调用 Depot Key 请求。
+
+建议：将 Depot Key 请求接入与其他 CM 关键操作一致的备用节点策略；保留明确的授权拒绝并停止不必要的后续阶段，或至少将原始原因与后续需要密钥的错误关联显示；为 CM directory 失败、备用节点成功/失败、Depot Key EResult=15 增加可确定的测试。该风险不是 Steam 授权绕过问题，不能通过跳过授权检查来处理。
+
+#### P3 — Steam AccessDenied 的任务 UI 文案固定称为“匿名”，但下载可能使用已登录会话
+
+`SteamAnonymousDownloadTaskHandler.execute()` 在调用 `downloadAndSaveDepot()` 时构造的 CM client 会传入 `SteamAccountSessionVault.shared.current()`。因此 `requestManifestRequestCode()` 既可能通过匿名 CM 请求，也可能通过已登录账号会话请求。当前 UI 对 `isManifestAccessDenied` 一律显示“Steam 拒绝了匿名下载授权”，并解释为“当前匿名访问权限未获 Steam 授权”。当错误来自已登录会话时，该文案不准确，可能让用户误以为应用没有使用当前账号。
+
+建议：文案改为“Steam 拒绝了当前会话的下载授权（AccessDenied）”；若需要进一步区分匿名/已登录，应把请求会话类型纳入受控的错误上下文，而不是根据错误类型猜测。
+
+### PICS Workshop 版本兼容性核对
+
+- Steam 官方 Steamworks 文档说明，Workshop 的最小/最大兼容边界是 Beta 分支名称；需要游戏开发者在 SteamPipe > Builds 中维护分支顺序，才能正确表达跨多个分支的范围（官方文档：https://partner.steamgames.com/doc/features/workshop/itemversioning）。
+- 当前 resolver 对无边界版本、精确分支版本进行匹配；对非精确范围只列出明确命名的端点，并增加 `unverifiedRangeCount`，不把未知顺序的中间分支擅自判为兼容。Smoke Test 明确断言该行为。因此本轮不将它列为缺陷；它是保守且可解释的限制。
+- `game_branch_min/max` 不应与 Workshop 内容自身的 Manifest ID 或 App Depot manifest ID 混用。当前候选保留作者快照的 Mod manifest ID，分支只作为授权请求上下文；没有发现把游戏 App manifest ID 直接当作 Mod 内容 manifest ID 的路径。
+
+### 本批总结
+
+- Depot Key 缺少 fallback 和错误原因被吞并的既有 P2 风险得到更精确的调用路径和影响条件确认。
+- 新增 P3 任务状态文案不区分匿名/已登录 CM 会话的问题。
+- PICS 分支范围处理经 Steam 官方文档对照后，当前保守实现未发现错误，不新增缺陷。
+- CI #681 仍是最近一次应用代码验证；当前应用代码与该基线一致。CI 绿色不代表 Steam 对目标 Depot 的授权一定成功。
+
+### 后续审查范围
+
+继续检查剩余测试覆盖、工程配置、Steam UGC 文件写入与 Supply Station 调用边界，并确认 README / PROJECT_CONTEXT / 协议说明的当前状态摘要。PR #2 保持 Draft / Open / Unmerged；未经用户明确授权不合并。
