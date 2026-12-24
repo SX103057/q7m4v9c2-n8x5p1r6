@@ -392,3 +392,46 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 新增两个 P3：Manifest 缺少 Signature section 仍可通过结构解析；CM 声明为 uint32 的字段在部分位置使用截断转换，异常大值可能回绕成另一个 ID。两者均为静态输入校验风险，没有观察到真实线上坏响应。
 - 前几轮已登记的 P2（Supply Station UGC redirect policy、Steam Depot Key fallback / error swallowing）仍未修复；Round 5 P3（Steam Web API 详情 fallback 缺少响应 PublishedFileID 比对）仍未修复。
 - 本批没有改应用代码。PR #2 继续保持 Draft / Open / Unmerged；未经用户明确授权不合并。后续继续检查剩余调用链与回归覆盖，不能把 CI 通过等同于所有异常协议输入均已安全处理。
+
+
+## 2026-12-25 续审批次（八）
+
+### 审查基线与范围
+
+- PR #2 HEAD：134e272c14fca252239acb6fb3d628ee89a29e0d；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。本批复核时 PR 为 Draft / Open / Unmerged，GitHub 返回 mergeable=true。
+- 对比最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9 与分支，8 个后续提交仍只涉及 docs/PR2_CODE_REVIEW_LOG.md；应用代码没有新的提交。
+- 本批只读检查 SteamAppInfoParser、SteamPICSPayloadParser、CM PICS 收包路径、SupplyStationDescriptor / SupplyStationAPIClient、SupplyStationDownloadTaskHandler、DownloadManager 与相关 Smoke Tests。仅追加本审查日志，不更改应用代码、main、PR 状态或分支权限。
+
+### 新增发现
+
+#### P3 — VBKV 头部 CRC32 字段被跳过，损坏的 Binary KeyValues 仍可解析
+
+- SteamAppInfoParser.parseRoot() 识别 VBKV 四字节 magic，并要求至少八字节；BinaryParser.init() 随后直接把读取 offset 设为 8，跳过后四字节 checksum，没有与余下 payload 计算出的 CRC32 比较。
+- 当前 Smoke Test 的 testSteamAppInfoWorkshopDepotParser 明确构造 VBKV 数据：头部后写入 0 作为 CRC field，然后继续断言 package AppID / depotID 解析成功。该测试实际固定了 CRC 不参与校验的现状。
+- VBKV 格式参考解析器 ValvePython/vdf 的 vbkv_loads() 会从偏移 4 读 checksum，并要求其与 crc32(s[8:]) 相等；vbkv_dumps() 则对 payload 计算 CRC32 后写入头部。相关实现副本可参照 https://fossies.org/linux/Bottles/bottles/backend/utils/vdf.py （vbkv_loads / vbkv_dumps）；格式说明也明确 VBKV magic 后跟 CRC32：https://reverseengineering.wiki/index.php/Format:KeyValues1_(VDF,_ACF)。
+- 影响限定：这是容器完整性 / 数据损坏检测缺口，不是认证或抗恶意篡改机制；CRC32 本身不是密码学签名，攻击者若可同时重算 CRC 仍可构造有效数据。当前没有发现实际 PICS 响应 checksum 不匹配或由此导致错误 Workshop Depot 选择的记录。
+- 建议：按 VBKV 定义把 bytes[8...] 计算 CRC32，与头部 little-endian checksum 比较；加入正确 CRC 成功、checksum 被翻转时拒绝，以及只改 payload 不重算 checksum 时拒绝的测试。现有零 CRC fixture 应改为生成正确 checksum，而不是继续作为成功样本。
+
+### DIRECT / PICS 收包链复核：未发现新增缺陷
+
+- Supply Station DIRECT 描述符必须匹配任务 AppID 和 PublishedFileID；URL 必须为 HTTPS 且拒绝 userinfo。下载执行器将重定向策略设为 same-origin HTTPS。
+- DIRECT 下载接收端拒绝 HTTP 206 和非 2xx 响应；收到 Content-Length 时会检查与描述符文件大小及下载上限是否一致；数据流中持续执行最大字节数限制；完成时再次检查实际接收字节数与描述符声明大小是否一致；失败时删除 staging 文件。
+- Supply Station API JSON 响应有 2 MiB 上限；descriptor 解码后会再次核对 identity、过期时间、DIRECT URL 或 UGC 字段。未发现可以通过响应字段将 DIRECT 文件落盘路径导向下载目录外部的路径。
+- Steam PICS ProductInfo / PackageInfo parser 会按 requested AppID / PackageID 过滤嵌套返回记录；同一响应内相同 ID 的重复 buffer 若内容不同会拒绝；响应字节数和 fragment 数均有限制。CM 收包按 expected message ID 与 jobIDTarget 关联请求。本批未发现新的跨请求响应串线。
+- SteamAppInfoParser 对 KV 输入的总体 payload、token 数、嵌套深度、单 token 长度都有限制；Binary KV reader 对字段类型、字符串终止、blob 长度、WideString 长度和完整缓冲区消费均有检查。本批没有新增整数越界或不受限递归问题。
+- Supply Station DIRECT 已有用户侧已验收下载行为，本批未要求用户重测，也没有修改任何业务路径。
+
+### 既有发现状态
+
+- P2：Supply Station UGC per-task redirect policy 未显式传入 same-origin 策略，仍未修复。
+- P2：Depot Key CM 目录失败缺少备用回退、上层吞并拒绝错误，仍未修复。
+- P3：Steam Web API 详情 fallback 未核对 response PublishedFileID，仍未修复。
+- P3：Manifest Signature section 缺失 / 重复未校验，仍未修复。
+- P3：CM uint32 字段采用 truncating conversion，仍未修复。
+- 本批新增 1 个 P3：VBKV CRC32 未验证。没有观察到线上 checksum 错误或实际文件损坏事件。
+
+### 本批结论
+
+- DIRECT 下载路径、PICS response identity binding 与 AppInfo KV 的资源上限复核通过静态检查；没有新增已观察到的实际用户故障。
+- 新增的 VBKV CRC32 缺口属于防御性容器完整性问题，优先级 P3；建议补校验和回归用例。
+- PR #2 继续保持 Draft / Open / Unmerged；未经用户明确授权不得合并。仅追加本日志；不改应用源代码、main、分支名、权限或可见性。
