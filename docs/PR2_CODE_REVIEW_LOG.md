@@ -845,3 +845,51 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 当前生产下载流程通过原子目录预留实现每个任务独立输出；失败清理和历史删除采用非递归空目录清理，未发现新的共享目录误删路径。
 - 新增问题属于历史存储层的跨记录路径所有权约束缺失；常规 handler 当前通过独立目录规避了触发条件，但历史数据校验和删除操作本身未建立该不变量。
 - 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
+
+
+## 2026-12-25 续审批次（十七）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：`6896e6d5d4d4e828029aedf0ce9b958b5415244e`；base/main：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。写入前 PR 为 Draft / Open / Unmerged，GitHub 返回 mergeable=true。
+- 对照最后一次应用代码测试基线 `0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9`，写入前分支领先 17 个提交、落后 0 个提交；差异仍只有本审查日志，应用源码未变化。
+- 本批进一步检查任务队列取消按钮与 worker、任务账本状态转换、失败/取消重试、DownloadProgressDelegate、Steam/Supply Station Depot 下载取消传播、临时 chunk 目录与文件 assembly 回滚，以及对应 Smoke Tests。仅追加本日志，不修改应用源码。
+
+### 取消与重试链路复核：未发现新增独立缺陷
+
+- UI 的“取消当前下载”操作调用当前 `activeTransferTask.cancel()`；队列 worker 自身不被取消，而是等待当前 transfer 收尾。当前执行任务把 `Task.isCancelled`、`CancellationError` 和 `URLError.cancelled` 归入取消分支，尝试将该任务转为 `cancelled`；worker 收尾后仍可继续取下一条 queued 任务。
+- `DownloadTaskStore` 只允许 queued → running/cancelled、running → completed/failed/cancelled/interrupted，以及 failed/cancelled/interrupted → queued。completed 不允许直接重新启动；失败/取消重试会递增 attempt，并生成新的 queueOrder，避免重试旧任务插队越过已经等待的任务。
+- 重试通过状态转换更新同一任务记录，不重建任务身份；来源、sourceItemID、AppID / PublishedFileID、下载 method、Steam branch 和选定 manifestID 均保留。现有 `testDownloadTaskStore` 覆盖任务 FIFO、运行后取消、重试移到队尾、Steam 版本选择保留以及不同来源重试。
+- 直接文件下载使用 URLSession task cancellation handler；delegate 在失败回调中删除 staging 文件，成功回调才把 staging 文件移动到目标目录。调用方在 await 后再次检查 Task cancellation；若取消已生效，则删除刚提交的目标文件并抛出取消错误。Steam / Supply Station handler 的失败分支还会尝试删除本次预留的空目录。
+- SteamPipe / Supply Station UGC 在请求 manifest、每个 chunk、解码后和文件组装阶段检查 cancellation；chunk cache 使用任务独立 UUID 临时目录并通过 defer 清理。文件 writer 在 staging、目录创建和逐文件发布阶段接受 cancellation check；正常取消/抛错会回滚本次 staging 和已发布文件。
+- 现有 `testSupplyStationUGCHandlerCancelsInFlightChunkRequest` 使用延迟的 mock chunk 请求验证取消确实停止进行中的 URLProtocol 请求，并断言不留下输出目录或成功历史；Depot writer 测试在 assembly 中主动触发 CancellationError，并断言输出根目录为空。此前已有的本地 HTTP 慢速取消 fixture 也覆盖直接下载取消边界。
+- 未发现当前 UI 取消动作会删除其他排队任务、把当前活动任务直接从账本删除、把取消状态误记为完成，或绕过来源隔离。取消操作发生在传输已完成且最终文件已经提交之后时，完成与取消之间存在正常的收尾竞态窗口；本批未将“提交已完成后取消来不及生效”扩大认定为独立缺陷。
+- 本轮为静态代码审查与现有测试断言核对，没有执行 CI 或实机测试；未声称重新运行这些测试。
+
+### 既有问题状态
+
+- P2：下载历史容量策略会阻止新任务；需要产品层面明确文件保留/删除意图。
+- P2：Steam Depot 多文件发布无法保证进程崩溃/断电时整目录原子提交。
+- P2：下载管线缺少覆盖整项任务的统一绝对 deadline。
+- P2：启动恢复在恢复成功前设置 didRestoreTaskState，历史读取错误可能导致误标 interrupted 且同一页面生命周期不再自动重试。
+- P2：Supply Station UGC per-task redirect policy 未显式传入 same-origin 策略。
+- P2：Depot Key CM 目录失败缺少备用回退、上层吞并拒绝错误。
+- P2：公开 SteamPipe 在 HTTPS 失败后回退 HTTP 的内容真实性风险，仍待产品决策。
+- P2：Steam 二维码登录失败后重试使用未受 sheet 生命周期管理的 Task。
+- P3：前置流程卡片可能因终态任务记录被回收而永久显示等待。
+- P3：前置计划对“本地已存在”的判断是静态快照；历史/文件删除后计划状态不刷新。
+- P3：计划达到 10 项后无条件淘汰最早快照；活动流程可能失去分组追踪。
+- P3：历史删除 journal 经历史刷新恢复时，没有同步协调 completed 任务记录和导出 ZIP。
+- P3：依赖图最大 100 个前置与任务账本默认 100 条记录不匹配；最坏情况下前置全部入队后父 Mod 入队失败。
+- P3：不同历史记录可能引用同一个相对路径；删除其中一条可能删除另一条仍引用的文件，当前生产 handler 的独立目录机制未显示正常触发路径。
+- P3：Steam Web API 详情 fallback 未核对返回 PublishedFileID。
+- P3：Manifest Signature section 缺失 / 重复未校验。
+- P3：CM uint32 字段使用 truncating conversion。
+- P3：VBKV CRC32 未验证。
+
+### 本批结论
+
+- 队列串行执行、取消传播、状态转换和重试顺序在代码中有明确边界；直接下载与 UGC chunk/assembly 的取消清理也有针对性测试断言。
+- 本轮没有新增可独立确认的 P2 / P3 缺陷；此前已记录的整任务缺少绝对 deadline、Depot 多文件崩溃非原子提交和 QR 登录重试 Task 生命周期问题仍需单独处理，不因本轮复核而视为解决。
+- 后续审查可转向来源请求响应与模型绑定边界，特别是 Steam CM / Supply Station 协议数据在进入 UI、缓存与历史状态之前的身份一致性和异常响应处理。
+- 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
