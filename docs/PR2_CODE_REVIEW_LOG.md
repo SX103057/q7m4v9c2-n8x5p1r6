@@ -668,3 +668,58 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 来源隔离与前置条目任务身份匹配具备 source + AppID + PublishedFileID 三重限定；未发现 Steam / Supply Station 之间的任务状态串线。
 - 新增风险限于 10 项计划快照的无条件淘汰：底层下载任务继续存在，但活动流程的分组界面和计划级结果汇总可能消失。
 - 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
+
+
+## 2026-12-25 续审批次（十四）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：e6d27ce43ddbf033f95dec47f89c531a46c60e23；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / open / Unmerged，GitHub 返回 mergeable=true。
+- 对照最后一次应用代码测试基线 `0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9`，写入前分支领先 14 个提交、落后 0 个提交；此前差异只有本审查日志文件，应用源码未变化。
+- 本批检查 DownloadArchiveExporter、DownloadArchiveExportRegistry、ContentView 导出与删除入口、DownloadHistoryStore 的删除 journal/replay、任务历史协调，以及对应 Smoke Tests。仅追加本日志，不修改应用源码。
+
+### 导出和删除路径核查：基础实现未发现 ZIP 内容串项
+
+- DownloadArchiveExporter 使用每次独立生成的 UUID 文件名；要求一条历史记录的全部相对路径属于同一个 Downloads 子目录，拒绝不安全路径、符号链接、重复 ZIP 内路径和非普通文件。
+- 导出前计算源文件大小与 CRC32，写入时再次计算并核对大小/CRC32；复制失败时删除本次未完成 ZIP。导出负载上限为 2 GiB，且当前只生成 ZIP32，不把 ZIP64 sentinel 当作普通值。
+- DownloadArchiveExportRegistry 以历史记录 UUID 分别保存 ZIP URL；ContentView 当前只允许一个导出任务同时运行，生成 ZIP 后还会确认所属历史记录仍存在才注册分享目标。正常直接删除历史成功后，会删除该记录对应的 ZIP。
+- 未发现两个 Mod 的 ZIP 分享目标互相覆盖、导出文件名碰撞或 ZIP 内容被错误拼接的代码路径。
+
+### 新增发现
+
+#### P3 — 历史删除 journal 经刷新恢复时，没有同步清理已完成任务记录和导出 ZIP
+
+- DownloadHistoryStore.remove() 先写入 pending-deletion journal，再删除历史记录跟踪的文件，最后保存更新后的历史索引并清除 journal。若文件已经删除、但历史索引写入失败，remove() 会抛错并保留 journal；这是设计好的可恢复事务。
+- 用户在同一应用会话中拉动历史列表刷新时，ContentView 的 .refreshable 只调用 loadDownloadHistory()。该方法通过 historyStore.load() 完成 pending-deletion journal 的恢复，并更新 downloadHistory，但没有调用 reconcileCompletedTasksWithHistory()，也没有核对/清理 exportedArchives。
+- 正常删除成功路径会在 deleteDownloadHistory() 中调用 reconcileCompletedTasksWithHistory()，并通过 exportedArchives.removeArchive(for:) 删除对应 ZIP；应用启动恢复路径也会在 loadApplicationState() 中进行任务历史协调。但“此前删除失败，随后由历史刷新触发 journal 恢复”这条路径绕过了这两处清理。
+- 因此，历史行和原下载文件已经被 journal 删除后，同一会话中的 DownloadTaskStore 仍可能保留一个无对应历史记录的 completed 任务；其详情/流程状态仍可能显示“下载任务已完成”。若该记录此前已导出 ZIP，注册表中的 URL 和临时目录中的 ZIP 也不会被此刷新路径清理。ZIP 不再有历史行可供分享，但文件可能继续占用临时存储空间，直至系统回收或其他清理发生。
+- 该 ZIP 可能较大：导出器允许最多 2 GiB 的源文件负载。此处不是 ZIP 内容串项或原 Mod 文件残留；问题是删除事务恢复后，旁路状态与派生导出文件未一起协调。
+- 定级 P3：只在“删除事务已经删除源文件但历史索引写入失败，随后同一会话通过刷新恢复 journal”这一条件路径出现；不是普通成功删除路径的普遍问题。本轮确认静态代码路径，未实机复现。
+- 建议：把成功读取/恢复历史后的协调集中在 loadDownloadHistory() 成功分支：对 completed 任务按当前历史索引执行 reconcile；对 registry 中已不存在的 history entry ID 移除注册并删除其 ZIP。注册表可增加按有效历史 ID 集合批量清理的接口；另可在启动时清理应用自有导出临时目录中的孤立 ZIP，避免崩溃/重启留下失去注册表引用的文件。
+
+### 测试覆盖核对
+
+- testDownloadHistoryDeletionRecovery 覆盖了 journal 写入失败时不得开始删文件，以及“文件已删除、历史索引写入失败”后由下一次 historyStore.load() 完成恢复；同时覆盖路径不匹配的 journal 不得删除其他文件。
+- testDownloadArchiveExportRegistry 覆盖不同历史 UUID 的 URL 隔离、单条替换与删除；testDownloadArchiveExporter 覆盖 ZIP 结构、CRC32、目录布局、路径遍历和符号链接拒绝。
+- 这些测试分别验证 HistoryStore、Exporter 与 Registry 的单独行为，没有覆盖 ContentView 中“删除失败 → refreshable 恢复 journal → 同步清理任务状态和导出 ZIP”的跨组件流程。当前工程无 XCTest/UI 自动化目标；本轮为静态审查，未执行设备测试。
+
+### 既有问题状态
+
+- P2：启动恢复在恢复成功前设置 didRestoreTaskState，历史读取错误可能导致误标 interrupted 且同一页面生命周期不再自动重试，仍未修复。
+- P2：Supply Station UGC per-task redirect policy 未显式传入 same-origin 策略，仍未修复。
+- P2：Depot Key CM 目录失败缺少备用回退、上层吞并拒绝错误，仍未修复。
+- P2：公开 SteamPipe 在 HTTPS 失败后回退 HTTP 的内容真实性风险，仍待产品决策。
+- P2：Steam 二维码登录失败后重试使用未受 sheet 生命周期管理的 Task，关闭页面后可能继续轮询并异步写入账号会话，仍未修复。
+- P3：前置计划对“本地已存在”的判断是静态快照；历史/文件删除后计划状态不刷新，仍未修复。
+- P3：计划达到 10 项后无条件淘汰最早快照；尚未完成的活动流程可能失去分组追踪，仍未修复。
+- 本轮新增 1 项 P3：历史删除 journal 经历史刷新恢复时，没有同步协调 completed 任务记录和导出 ZIP；旁路任务状态可能陈旧，导出 ZIP 可能成为无 UI 引用的临时文件。
+- P3：Steam Web API 详情 fallback 未核对返回 PublishedFileID，仍未修复。
+- P3：Manifest Signature section 缺失 / 重复未校验，仍未修复。
+- P3：CM uint32 字段使用 truncating conversion，仍未修复。
+- P3：VBKV CRC32 未验证，仍未修复。
+
+### 本批结论
+
+- ZIP 生成本身有路径、大小、CRC32 和写入失败清理保护；注册表按历史 UUID 隔离，未发现导出内容或分享目标互相串项。
+- 新增风险在历史删除 journal 的同会话刷新恢复路径：HistoryStore 正确完成删除后，ContentView 没有同步协调任务 ledger 和 ZIP registry/临时文件。
+- 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
