@@ -1581,3 +1581,28 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 本轮新增 1 项条件性 P3：目录创建竞态会让回滚错误认领并删除另一执行者创建的空目录。
 - 本轮未发现大小写或 Unicode 路径碰撞会覆盖已有文件的证据；这些冲突会在 staging / 目录创建阶段失败并清理暂存输出。
 - 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
+
+
+## 2026-12-25 续审批次（三十四）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：`1de3895cf374b015ae29f520914d75ea2556c922`；base/main：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。写入前 PR 为 Draft / Open / Unmerged。
+- 对照最后一次应用代码测试基线 `0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9`，分支领先 34 个提交、落后 0 个提交；差异仍只有审查日志，应用源码未变化。
+- 本批只读检查 `SteamDepotManifestArchive.extractSinglePayload()`、`findEndOfCentralDirectory()`、raw DEFLATE C wrapper 及 ZIP Smoke Tests；范围包括 EOCD / central directory / local header 偏移与边界、重复签名、压缩和解压上限、CRC 与结构重叠。仅追加本日志。
+
+### 结构与解压保护复核
+
+- EOCD 搜索范围限定在文件末尾最多 65,535 字节注释及 22 字节固定记录内；成功候选还要求 `endOffset + 22 + commentLength == archive.count`，并且中央目录声明的 offset + size 必须正好到达 EOCD。多磁盘、ZIP64 sentinel、多条目和加密条目均拒绝。
+- 中央目录条目要求文件名非空、条目头及 name/extra/comment 长度不越界；local header 要求签名正确、文件名长度及原始字节与 central header 一致、压缩方法一致；local header 后的压缩数据必须完整落在中央目录之前。该实现只解包内存 payload，不使用 ZIP entry 文件名创建磁盘路径。
+- Stored 数据要求压缩长度等于解压长度；raw DEFLATE 输出缓冲区按中央目录声明的解压长度预分配。两种长度均受 64 MiB 上限；C wrapper 还要求 zlib 返回 `Z_STREAM_END`、输入字节全部消费、输出字节数精确匹配。解压后重新计算 CRC32 并与 central header 比较。
+- EOCD 反向搜索需要结合 comment length 判断候选；AOSP 的 ZIP helper 会对每个候选逐一核对 comment length 后才接受：https://android.googlesource.com/platform/frameworks/base/+/refs/heads/main/core/java/android/util/apk/ZipUtils.java。ZIP 结构说明也明确要求 EOCD 注释长度与文件尾部一致，并讨论反向定位规则：https://commonzip.org/spec/#end-of-central-directory。当前实现将长度等检查放在候选返回后的主解析函数中；对符合格式约束的归档，没有确认会选错 EOCD 的实际路径，因此本轮没有把这一点另列为缺陷。
+- local header 的 CRC32 / compressedSize / uncompressedSize 冗余字段没有与 central header 逐项比较；当前实际解包由 central header 的长度界定，随后对真实解压长度和内容 CRC32 验证。没有发现由此导致越界读取、错误落盘或不同内容被写入的证据，故仅记录为格式一致性测试可补充项，不定为缺陷。
+- `testManifestZIPStoredAndDeflated()` 覆盖 Stored / DEFLATE 正常解包；`testManifestZIPRejectsCorruptCRC()` 覆盖 CRC 拒绝；`testManifestZIPRejectsMultipleEntries()` 覆盖多条目拒绝。没有找到针对 local/central 文件名与压缩方法不一致、截断偏移、加密标志、ZIP64、超过 64 MiB、无效 DEFLATE 或压缩输入尾随数据的独立回归 fixture。C wrapper 的 `total_in == input_size` 检查已从源码确认拒绝 DEFLATE 尾随字节。本轮没有运行 CI、模拟器或 iPad 实机测试。
+
+### 本批结论
+
+- 本轮没有新增可确认的 P1 / P2 / P3 缺陷。
+- 当前 Manifest ZIP 解包器具有单条目约束、压缩/解压大小上限、central/local 文件名与压缩方法一致性、数据范围边界、精确 DEFLATE 输入/输出长度及 CRC32 校验；没有发现 ZIP 条目路径被用于磁盘写入的路径穿越面。
+- 测试仍偏基础，建议后续补充 local/central 元数据不一致、边界截断、超限与 ZIP 特殊记录 fixture；这属于覆盖补强建议，不把未证实的风险登记成缺陷。
+- 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
