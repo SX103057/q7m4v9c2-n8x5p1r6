@@ -301,7 +301,7 @@ struct ContentView: View {
                                         .buttonStyle(.plain)
                                     }
 
-                                    Text("注意：游戏兼容范围是 Mod 作者声明的信息；下载授权分支来自 Steam Depot 当前 Manifest 对照。未匹配的历史版本不会被猜测成可下载分支。")
+                                    Text("注意：游戏兼容范围来自 Mod 作者声明；候选分支根据 Steam 返回的应用分支信息匹配。候选分支不代表已获下载授权，实际授权由 Steam 服务端在下载时决定。未验证的跨分支范围不会自动展开。")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }
