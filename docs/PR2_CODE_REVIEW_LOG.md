@@ -1203,3 +1203,36 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 本批核对了 `testSteamPICSRequestAndResponseParsing`、`testSteamAppInfoWorkshopDepotParser` 和相应 Smoke Test 入口；未发现覆盖“无 token 且未明确 denied”分支的断言。
 - 本批为静态代码路径与协议 schema 核对，没有执行 CI、模拟器或 iPad 实机测试；没有声称真实 Steam CM 返回了异常 AccessToken 响应。
 - 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
+
+
+## 2026-12-25 续审批次（二十四）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：`5d1131e74b8ed1f078ddcfd5c320649748411567`；base/main：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。写入前 PR 为 Draft / Open / Unmerged。
+- 对照最后一次应用代码测试基线 `0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9`，分支领先 24 个提交、落后 0 个提交；差异文件只有本审查日志，应用源码未变化。
+- 本批只读复核 `SteamCMAnonymousClient.requestWorkshopDepotMetadata()`、PICS ProductInfo 接收/错误转换、Steam EResult 的官方定义，以及 `testSteamPICSRequestAndResponseParsing` 覆盖范围。仅追加本日志，不修改应用代码。
+
+### 新增发现
+
+#### P3 — PICS 把 EResult.TryAnotherCM 当作终止错误，未切换备用 CM
+
+- `receivePICSProductInfoResponses()` 在 PICS ProductInfo 响应头的 `resultCode != 1` 时抛出通用 `.serviceMethodRejected(method, resultCode, message)`；收到 `ClientLoggedOff` 时也会把其 EResult 转成同一错误类型。
+- 外层 `requestWorkshopDepotMetadata()` 对 `.serviceMethodRejected` 直接 `throw`，不把当前节点记入失败列表，也不继续遍历其余 CM candidates。因此，PICS 请求只要收到任意非 OK 的 EResult，就会结束整次 AppInfo 查找。
+- 但 EResult 并非全部代表访问拒绝。Valve 的 Steamworks EResult 表将 `k_EResultTryAnotherCM` 定义为值 48，语义是“当前 CM 无法服务该请求，应尝试另一个 CM”；`k_EResultServiceUnavailable` 值 20 则表示请求的服务当前不可用（官方定义：https://partner.steamgames.com/doc/api/steam_api#EResult）。SteamKit 的 CM 客户端也会在 LogOnResponse / LoggedOff 的 TryAnotherCM 或 ServiceUnavailable 情况下把当前节点标记为坏节点（参考：https://github.com/SteamRE/SteamKit/blob/master/SteamKit2/SteamKit2/Steam/CMClient.cs）。
+- 因而，如果 PICS ProductInfo 请求收到 EResult 48，当前实现会违背该结果码要求的“尝试另一个 CM”语义，直接终止；值 20 也值得按节点不可用策略评估。该问题会降低 PICS 元数据查询可用性，尤其当第一候选 CM 无法处理请求、但后续候选可用时。
+- 这不是授权绕过。明确的 `AccessDenied`（值 15）及其他明确权限拒绝必须继续终止，不得通过换节点规避；建议仅将协议明确指示换 CM 的结果（至少 48）分类为当前节点失败，并在既有 PICS 总 deadline 内尝试下一节点。对 ServiceUnavailable（20）可另按保守重试策略处理。
+- 当前 `testSteamPICSRequestAndResponseParsing` 覆盖 PICS payload/token 成功、missing-token、unknown-AppID 和明确 denied 解析，但没有覆盖 CM packet resultCode 到 candidate-loop 的错误分类，也没有验证 EResult 48 会切换节点、EResult 15 会立即停止。
+- 未观察到真实 Steam CM 在 PICS 请求中返回 EResult 48/20；本批是由明确协议语义与静态调用链确认的条件性问题，未进行实机复现。建议添加确定性测试：第一节点返回 EResult 48、第二节点返回有效 AppInfo 时应成功；第一节点返回 AccessDenied 时不得请求第二节点。
+
+### 其他 PICS 边界复核
+
+- PICS ProductInfo 响应仍要求匹配当前 jobIDTarget；响应片段数量最多 16、累计字节不超过 32 MiB，等待片段与心跳处理有单独边界。本轮未发现新的响应串线或资源预算缺陷。
+- PICS 多片段 parser 对重复且冲突的 AppInfo buffer 会拒绝；response_pending 最终状态、requested AppID 过滤，以及 package-info 诊断不阻塞主 AppInfo 路径均已检查。未发现新的独立问题。
+- Round 23 已记录的“无 access token 且无明确 denied 却误判 AccessDenied”与本轮 EResult 48 的节点切换问题发生在不同错误分支，二者不重复；既有 PICS 身份过滤、字段预算和整数转换问题也不重复登记。
+
+### 本批结论
+
+- 新增 1 项条件性 P3：PICS 将 EResult.TryAnotherCM（48）作为通用 serviceMethodRejected 终止，未按协议切换到备用 CM；明确 AccessDenied 仍必须终止。
+- 本批为代码路径、协议定义与测试覆盖静态复核，没有运行 CI、模拟器或 iPad 实机测试；没有声称 Steam 真实返回过该 EResult。
+- 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged。应用源码、main、分支名、仓库权限及可见性均未修改。
