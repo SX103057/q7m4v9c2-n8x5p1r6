@@ -1086,3 +1086,43 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - Supply Station 的主要下载身份绑定、详情二次核验、descriptor 内容身份固定、CDN origin 绑定与授权刷新流程总体具备保护；本轮未发现身份校验被绕过。
 - 新增两项条件性 P3：catalog 列表缺少 PublishedFileID 唯一性保证；CDN token query 允许重复 expiration_time，客户端与服务端可能对缓存有效期产生不同解释。
 - 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
+
+
+## 2026-12-25 续审批次（二十一）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：`9dc43438617831c5e98b2cdb19ea99c0ba943d38`；base/main：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。写入前 PR 为 Draft / Open / Unmerged，GitHub 返回 mergeable=true；当前仓库 API 元数据明确为 `public`。
+- 对照最后一次应用代码测试基线 `0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9`，写入前分支领先 21 个提交、落后 0 个提交；差异仍只有本审查日志，应用源码没有变化。
+- 本批检查公开仓库可发现性、历史文档交叉链接、凭证模式、GitHub Actions 最小权限、Xcode 工程签名/权限声明和 Info.plist 文件共享设置。仅追加本日志，不修改应用源码、配置或其他文档。
+
+### 新增发现
+
+#### P2 — 历史文档公开保留旧仓库路径，GitHub 永久重定向直接暴露当前仓库身份
+
+- 当前仓库 `SX103057/q7m4v9c2-n8x5p1r6` 的 GitHub API 元数据为 `visibility=public`，repository ID 为 `1478798797`。
+- 对旧仓库路径 `SX103057/111111111111111` 发起 GitHub API 查询，GitHub 返回 `Moved Permanently`，并将其指向 `https://api.github.com/repositories/1478798797`；该 repository ID 与当前仓库完全相同。这说明旧路径不是失效的历史链接，而是当前仓库改名后的永久别名。
+- 当前 PR 分支至少有 35 处旧路径引用，分布在以下公开文档：
+  - `docs/CAT_STATION_V1_0_5_APK_ANALYSIS.md`：3 处；
+  - `docs/PROJECT_CONTEXT_ADDENDUM_2026-12-03.md`：8 处；
+  - `docs/PROJECT_CONTEXT_ADDENDUM_2026-12-05.md`：2 处；
+  - `docs/PROJECT_CONTEXT_ADDENDUM_2026-12-07_SUPPLY_STATION.md`：22 处。
+- 更关键的是，2026-12-07 补记第 186 行明确写出“实际仓库是 `SX103057/111111111111111`”，同时同一文档保留了旧仓库的 Actions run 和 unsigned IPA artifact 直链。访问任一旧路径即可由 GitHub 永久迁移定位到当前 repository ID。
+- PR #2 当前为 public repository 上的 Open/Draft PR；因此这些分支文档可通过公开 PR 内容查看，并不需要等待合并进 main 才会暴露。
+- 影响：没有证据表明这里泄露了密码、Steam cookie、CDN token 或 Depot Key；但它直接破坏了此前“使用随机仓库名降低关键词发现概率”的目标。知道旧名称或旧 CI/artifact 链接的人可以反向定位当前仓库。按用户明确提出的仓库隐蔽目标，本项定级 P2（公开信息关联 / 可发现性泄露），不是应用运行时漏洞。
+- 建议修复时，从公开分支文档中移除旧仓库全路径与旧 Actions/artifact 深链；历史状态可保留为日期、commit 前缀、run number 与测试结论，不必暴露可反向解析的旧 owner/repo 路径。对外公开的项目上下文应只保留必要摘要，详尽内部时间线应放在非公开位置。**本轮没有执行这些修改**，因为当前授权仍只允许追加审查日志。
+
+### 其他公开面核查
+
+- 对 README、项目上下文、Cat Station APK 分析、各日期补记、Steam UGC 协议文档、STS2 产品需求、第三方声明和工程/工作流配置运行常见高置信度凭证模式检查；未命中 PEM 私钥、常见 GitHub/AWS/Google/Slack API key、JWT 形态、Bearer 凭证、Steam 登录 cookie、邮箱地址、用户 home 路径或 RFC1918 私有 IP。该扫描不是 GitHub Secret Scanning 的替代品，也不能证明不存在所有未知格式的敏感数据。
+- `.github/workflows/ios-build.yml` 声明 `permissions: contents: read`；未发现引用 `secrets.*` 或显式提升仓库写权限的步骤。手动 UGC 探针把输入放入环境变量并作为带引号的单独 CLI 参数传递，未发现 shell 字符串拼接注入路径。
+- 工作流使用官方 `actions/checkout@v4` 与 `actions/upload-artifact@v4` tag，而非固定 commit SHA；这属于可选供应链加固项。当前 workflow 的仓库 token 权限只有 contents:read，本轮未把该惯例单独升级为缺陷。
+- Xcode 工程未发现配置 Development Team、Provisioning Profile 或自定义 Entitlements 文件；CI Release build 明确禁用代码签名。
+- `Info.plist` 打开了 `UIFileSharingEnabled` 与 `LSSupportsOpeningDocumentsInPlace`。这使 Documents 目录中的下载内容可通过 iOS Files 文件访问能力向用户展示；项目将下载产物放在 Documents/Downloads，因此它与导出/访问文件的产品用途一致。本轮没有证据表明任务历史、Steam 凭证或 Supply Station CDN 授权材料写入 Documents；该设置不是本轮新缺陷，但应在隐私说明中明确下载文件由用户通过 Files 管理。
+- `THIRD_PARTY_NOTICES.md` 明确声明项目自身许可证尚未选择；它没有暗示第三方代码许可自动覆盖本项目源码。此处属于发布前许可证决策，不是秘密泄露。
+
+### 本批结论
+
+- 本轮确认的重点不是凭证暴露，而是历史文档把旧仓库路径、旧 Actions / artifact 链接和当前仓库身份串成了可公开追踪关系。
+- 新增 1 项 P2：旧仓库路径被 GitHub 永久重定向到当前公开仓库，多个历史文档又显式保留该路径，直接削弱仓库改名带来的低可发现性。
+- 本轮没有修改 README、项目上下文、日期补记、工作流、Info.plist 或工程设置；只追加审查日志。PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。
