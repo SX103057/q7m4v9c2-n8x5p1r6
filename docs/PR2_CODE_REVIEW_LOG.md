@@ -260,3 +260,45 @@ Apple 的 URLSession 文档说明，`bytes(for:delegate:)` 的 `delegate` 参数
 ### 下一步审查
 
 继续核对下载队列到来源 handler 的身份/授权/历史写入交叉路径，以及所有尚未覆盖的 PR diff 文档边界。完整审查尚未结束。PR #2 保持 Draft / Open / Unmerged；未经用户明确授权不合并。
+
+
+## 2026-12-24 续审批次（五）
+
+### 审查基线与范围
+
+- PR #2 当前 HEAD：`69d830fd9345b82352a4fa37ef1258e89026bc0e`；base/main：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。本批开始时 PR 为 Draft / Open / Unmerged，GitHub 返回 `mergeable=true`。
+- 本批只读核对 `DownloadTaskExecutor.swift`、`DownloadTaskStore.swift`、`DownloadHistoryStore.swift`、`SupplyStationDownloadTaskHandler.swift`、`SteamWorkshopClient.swift`、`SupplyStationAPIClient.swift`、`SupplyStationModels.swift`、`SteamCMProtocol.swift`、`SteamCMAnonymousClient.swift`、`ContentView.swift` 及相关 Smoke Tests。
+- 本批仅允许追加本审查文档；未改应用代码、main、PR 状态、分支名或仓库权限。
+
+### 身份、来源和授权边界核验
+
+- Steam 执行器要求任务来源为 `steamAnonymous`，AppID / PublishedFileID 均为有效正整数，并要求 `sourceItemID == publishedFileID`；然后按记录标识重新查询条目，不直接使用队列中缓存的详情执行下载。
+- Steam CM 详情路径会核对返回的 PublishedFileID 与请求 ID 完全相等，并拒绝非公开、已封禁或缺少下载必要字段的条目。
+- Supply Station 执行器要求任务来源为 `supplyStation`，AppID / PublishedFileID 有效且 `sourceItemID == publishedFileID`。描述符接口接收任务中的两个标识，`SupplyStationDescriptor.validated(for:publishedFileID:)` 再次要求描述符返回值与请求的 AppID / PublishedFileID 一致，并验证过期时间、下载模式和端点。身份不匹配会在下载前失败。
+- 默认执行器按 `WorkshopSourceKind` 独立分派；未知来源失败关闭，不会自动发给 Steam handler。历史匹配与启动恢复也要求来源一致，避免 Steam 与 Supply Station 发布相同 AppID / PublishedFileID 时互相认领。
+- 任务启动恢复采用更严格的证明条件：必须同时匹配 task UUID、source、sourceItemID、appID、publishedFileID；同一 Mod 的另一条任务、旧历史（没有 task UUID）或其他来源的历史均不能把 running 任务错误标记为 completed。对应回归测试已覆盖重复任务与跨来源场景。
+- 重试仅允许从 failed / cancelled / interrupted 转回 queued；attempt 递增、queueOrder 更新，但原任务来源、条目标识、下载 method 以及 Steam branch / manifest 选择保留。完成任务不会通过该接口重新排队。活动任务有独立取消路径，不能通过删除终态任务接口直接从任务账本移除。
+- 历史删除采用持久化 journal：先写删除意图，再仅删除该历史项列出的安全相对路径，随后更新历史索引并清除 journal；启动读取时会恢复未完成删除。成功删除历史后再按 source-qualified identity 清理对应 completed task。该调用链没有发现新的跨来源误删路径。
+- 任务账本和前置流程快照只持久化标识、状态与展示信息，不包含 URL / token / Steam 登录凭证。Steam refresh token 由单独的 `SteamAccountSessionVault` 管理；选择记住时写入 Keychain，访问级别为 `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`；不选择记住时删除 Keychain 项但当前会话仍可暂存在内存。下载任务在执行时才读取当前会话。本批没有发现凭证写入任务 JSON、历史 JSON 或诊断日志的新增路径。
+
+### 新增发现
+
+#### P3 — Steam Web API 详情回退路径没有核对响应条目的 PublishedFileID
+
+`SteamWorkshopClient.fetchDetails(appID:publishedFileID:)` 的首选 Steam CM 路径会显式验证 `cmDetail.publishedFileID == numericFileID`。但当 CM 路径失败并回退到 Steam Web API 时，代码只读取 `publishedfiledetails.first`，核对 `result == 1`、可见性和封禁状态，然后把请求时的 `normalizedAppID` / `normalizedFileID` 写入返回的 `SteamWorkshopItemDetails`；没有读取并核对 API 响应自身的 `publishedfileid` 字段。
+
+因此，如果 Web API 在异常、错配或非预期响应情况下返回了另一条记录，后续流程可能把该记录的 file_url / consumer_app_id 等信息当成当前请求条目使用，并将下载历史标记成请求 ID。请求本身带有 `itemcount=1` 和指定 PublishedFileID，故这不是已观察到的线上错配，也没有证据表明 Steam 正常响应会这样做；这是回退路径缺少与 CM 路径一致的身份校验，属于低概率防御性完整性风险。
+
+建议：解析响应中的 `publishedfileid`，要求它可解析为正 UInt64 且严格等于请求的 `numericFileID`，否则抛出 invalid response / identity mismatch；增加一个 Web API mock 回归用例，令第一条响应记录的 ID 与请求 ID 不同，断言不会产生可下载详情。当前 Smoke Tests 覆盖 Steam handler 的任务记录身份检查和 CM 详情解析，但未发现对 `fetchDetails` Web API 回退响应 ID 错配的独立测试。
+
+### 未发现新的任务状态 / 历史问题
+
+- 本批没有发现重试时丢失已选 Steam branch / manifest、source 分流串线、运行中任务被终态删除、或历史删除误删其他来源文件的新路径。
+- 先前已记录的启动恢复失败后本轮不重试、跨调用实例缺少统一文件锁、下载任务总时限不足等事项仍按既有风险跟踪；本批不重复计为新增问题。
+- 前述 Supply Station UGC 任务级重定向策略不一致（P2）与 Depot Key fallback / 错误吞并（P2）仍未由本批检查消除；本批没有把它们重新描述为已发生的泄露或授权绕过。
+
+### 本批结论与后续
+
+- 来源隔离、任务身份校验、Supply Station 描述符绑定、重试字段保留、按 task UUID 恢复完成状态、历史删除 journal 和 Steam Keychain 凭证隔离均有明确代码实现；本批未发现这些环节的新缺陷。
+- 新增一个 P3：Steam Web API 详情回退路径缺少响应 PublishedFileID 与请求 ID 的一致性校验；这是静态防御性风险，未观察到真实错配。
+- PR #2 继续保持 Draft / Open / Unmerged；未经用户明确授权不合并。后续继续检查剩余 diff 与已有 P2/P3 风险，不改应用代码。
