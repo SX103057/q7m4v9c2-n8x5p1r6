@@ -785,3 +785,63 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 历史容量阻止新增下载而不自动删除旧索引/文件；任务账本只淘汰符合规则的终态任务记录，没有发现自动删除关联下载文件的路径。
 - 新增风险是最大前置图可消耗完任务账本的全部 100 个名额，导致父 Mod 无法入队；这是容量协调缺口，不是数据损坏或文件删除。
 - 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
+
+
+## 2026-12-25 续审批次（十六）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：`82cd64ad70b785eb7a893af118a9de16da1e0ef2`；base/main：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。写入前 PR 为 Draft / Open / Unmerged，GitHub 返回 mergeable=true。
+- 对照最后一次应用代码测试基线 `0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9`，写入前分支领先 16 个提交、落后 0 个提交；差异仍只有本审查日志，应用源码未变化。
+- 本批只读检查下载输出目录预留、Steam 与补给站四种下载路径、直接下载的目标目录约束、历史记录路径校验/删除、空目录清理和 ZIP 导出路径要求，并核对现有 Smoke Tests。仅追加本日志，不修改应用源码。
+
+### 下载目录隔离与清理核查
+
+- `DownloadOutputDirectoryCleanup.ensureDownloadsDirectory()` 先用 `lstat` 检查 Documents 与 Downloads 必须是真实目录；Downloads 缺失时只对最终目录调用 POSIX `mkdir`。已存在的符号链接和悬空符号链接都会被拒绝，不会沿链接创建目录。
+- `createUniqueDirectory()` 用 POSIX `mkdir` 原子占用每个下载目录名。名称已被文件、目录或符号链接占用时返回 EEXIST 并改用 UUID 后缀；不会复用已有目录。创建最多尝试 16 个候选名，极端连续冲突时明确失败。
+- 当前两类生产 task handler 均先预留任务独立目录，再把该目录传给下载器：Steam handler 覆盖直链和 SteamPipe Depot；Supply Station handler 覆盖 DIRECT 和 UGC。直链下载器再次验证指定目录是 Downloads 下的真实目录；Depot writer 接收预留目录作为本次输出根目录。
+- 下载失败时只调用 `removeIfEmpty()`；它要求目标是 Downloads 的直接子目录、拒绝符号链接，并用 `rmdir` 删除空目录。目录内仍有未跟踪文件时不会递归删除。历史删除也只逐个删除该记录登记的普通文件，再按最深优先顺序用 `rmdir` 清理空父目录。
+- 现有 `testDownloadOutputDirectoryCleanup` 已覆盖相同名称碰撞、已有空目录不复用、非空目录保留、目录外路径不删除、Downloads 根目录 symlink/悬空 symlink 拒绝，以及 cleanup 不跟随子目录 symlink。`testDownloadHistoryStore` 已覆盖跨条目删除保留其他文件、非跟踪文件保留，以及文件路径被替换为 symlink 后不会沿链接删除目标。没有发现新的目录名冲突、共享目录递归误删或当前下载 handler 复用旧目录的正常调用路径。
+
+### 新增发现
+
+#### P3 — 历史记录缺少跨条目的文件路径所有权约束
+
+- `DownloadHistoryStore.record()` 会把输入 file URL 转成相对路径，并用 `Set(relativePaths)` 检查当前新记录内部没有重复路径；但它没有检查这些路径是否已经被现有其他历史记录引用。
+- `loadEntries()` 只对每条记录分别调用 `isValidEntry`，也没有验证不同记录的 `relativePaths` 集合互不重叠。因此，历史 JSON 中即使两条记录指向同一个相对路径，也会通过当前结构校验。
+- `remove()` / `finishPendingDeletion()` 按被删除记录的 journal 路径直接移除文件，不会先检查其他历史记录是否仍引用该路径。若发生跨记录路径重叠，删除其中一条记录会把另一条记录所指向的文件一起删除，留下仍显示在历史列表、但文件已不存在的记录。
+- 当前生产下载 handler 先为每个任务原子预留独立目录，四种下载方式都使用各自目录；因此本批没有找到现行正常下载 UI 会制造跨条目相同路径的调用路径，也没有实际复现文件误删。此项是存储层对旧数据、共享路径调用者或未来新增下载入口缺少防御性约束，不应描述成已发生的用户数据丢失。
+- 定级 P3（条件性数据一致性风险）。建议在 `record()` 中拒绝与现有记录重叠的路径，并在 `loadEntries()` 对历史文件执行全局所有权校验；若确实需要兼容共享路径，则删除某条历史时应先确认没有其他记录引用该文件，或将文件所有权显式建模。补充两条历史记录共用一个路径、删除其中一条，以及带重叠路径的删除 journal 恢复测试。
+
+### 测试覆盖核对
+
+- `testDownloadOutputDirectoryCleanup` 覆盖目录占用与清理边界；`testDownloadHistoryStore` 覆盖逐文件删除、symlink 安全和非跟踪文件保留。
+- 现有测试没有覆盖不同历史记录之间共享相同 relativePath 的情况，也没有覆盖加载时拒绝跨条目路径重叠。
+- 本轮为代码静态审查与现有测试断言核对，未执行 CI、模拟器或 iPad 实机测试；没有把静态路径判断描述为复现结果。
+
+### 既有问题状态
+
+- P2：下载历史容量策略会阻止新任务；需要产品层面明确文件保留/删除意图。
+- P2：Steam Depot 多文件发布无法保证进程崩溃/断电时整目录原子提交。
+- P2：下载管线缺少覆盖整项任务的统一绝对 deadline。
+- P2：启动恢复在恢复成功前设置 didRestoreTaskState，历史读取错误可能导致误标 interrupted 且同一页面生命周期不再自动重试。
+- P2：Supply Station UGC per-task redirect policy 未显式传入 same-origin 策略。
+- P2：Depot Key CM 目录失败缺少备用回退、上层吞并拒绝错误。
+- P2：公开 SteamPipe 在 HTTPS 失败后回退 HTTP 的内容真实性风险，仍待产品决策。
+- P2：Steam 二维码登录失败后重试使用未受 sheet 生命周期管理的 Task。
+- P3：前置流程卡片可能因终态任务记录被回收而永久显示等待。
+- P3：前置计划对“本地已存在”的判断是静态快照；历史/文件删除后计划状态不刷新。
+- P3：计划达到 10 项后无条件淘汰最早快照；活动流程可能失去分组追踪。
+- P3：历史删除 journal 经历史刷新恢复时，没有同步协调 completed 任务记录和导出 ZIP。
+- P3：依赖图最大 100 个前置与任务账本默认 100 条记录不匹配；最坏情况下前置全部入队后父 Mod 入队失败。
+- 本轮新增 1 项条件性 P3：不同历史记录可引用同一相对路径，删除其中一条记录可能删除另一条仍引用的文件；当前 handler 的独立目录机制未显示正常生产触发路径。
+- P3：Steam Web API 详情 fallback 未核对返回 PublishedFileID。
+- P3：Manifest Signature section 缺失 / 重复未校验。
+- P3：CM uint32 字段使用 truncating conversion。
+- P3：VBKV CRC32 未验证。
+
+### 本批结论
+
+- 当前生产下载流程通过原子目录预留实现每个任务独立输出；失败清理和历史删除采用非递归空目录清理，未发现新的共享目录误删路径。
+- 新增问题属于历史存储层的跨记录路径所有权约束缺失；常规 handler 当前通过独立目录规避了触发条件，但历史数据校验和删除操作本身未建立该不变量。
+- 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
