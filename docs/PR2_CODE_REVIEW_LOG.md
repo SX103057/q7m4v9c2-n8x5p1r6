@@ -1170,3 +1170,36 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 新增 1 项条件性 P3：Supply Station DIRECT descriptor 允许空 fileName，非 nil 空字符串会阻断下载器回退到 HTTP/URL 建议文件名。
 - 本批为静态代码与 Smoke Test 覆盖核对，没有执行 CI、模拟器或 iPad 实机测试；没有声称真实 DIRECT 空文件名场景已发生。
 - 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
+
+
+## 2026-12-25 续审批次（二十三）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：`197c59b8469d8cdd0811f5bbe8c6700626fb4937`；base/main：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。写入前 PR 为 Draft / Open / Unmerged，GitHub 返回 mergeable=true。
+- 对照最后一次应用代码测试基线 `0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9`，写入前分支领先 23 个提交、落后 0 个提交；差异仍只有本审查日志，应用源码未变化。
+- 本批只读检查 `SteamAppInfoParser` 的 Workshop Depot / branch manifest 映射、`SteamPICSPayloadParser` 的 ProductInfo 与 AccessToken 解码、PICS CM 收包和候选节点错误分类，以及对应 Smoke Tests。仅追加本日志，不修改应用代码。
+
+### 新增发现
+
+#### P3 — PICS 访问令牌响应缺少目标 AppID 时，被误判为明确拒绝并终止备用 CM 节点尝试
+
+- Steam PICS 的 `CMsgClientPICSAccessTokenResponse` 协议将授权结果分成两个独立字段：`app_access_tokens`（field 3，内含 appid 与 access_token）和 `app_denied_tokens`（field 4，明确列出被拒绝的 AppID）。协议定义可核对：`https://docs.rs/crate/steamroom/latest/source/proto/steam/steammessages_clientserver_appinfo.proto`（`CMsgClientPICSAccessTokenResponse`）。
+- `SteamPICSPayloadParser.accessToken()` 只有在 field 4 明确包含 requested AppID 时才设置 `denied=true`；只有 field 3 存在对应 AppID 且 access_token 大于零时才返回 token。若响应中两者都没有目标 AppID，结果实际是 `token=nil, denied=false`（`SteamCMProtocol.swift`，约第 977–1005 行）。
+- 但 `requestPICSAppInfoBuffer()` 随后使用 `guard !tokenResult.denied, let accessToken = tokenResult.token`；只要 token 为 nil，就统一抛出 `.picsAccessDenied(appID)`，即使 `denied=false`（`SteamCMAnonymousClient.swift`，约第 824–830 行）。
+- 外层 `requestWorkshopDepotMetadata()` 又把 `.picsAccessDenied` 归入立即向上抛出的终止错误，不会继续尝试列表中的其他 CM 节点（同文件约第 689–690 行）。因此，一个语法可解析但没有返回目标 AppID 令牌、也没有明确拒绝记录的响应，会被报告成 Steam 明确拒绝访问，并提前结束 PICS 查询；如果该响应来自异常或不完整的 CM 节点，本可尝试的备用节点也被跳过。
+- 影响是条件性的 PICS 元数据读取可用性与错误诊断不准确；这不是下载授权绕过，也没有证据表明真实 Steam 服务器曾返回这种缺项响应。本轮没有观察到实际发生的 PICS 错误。
+- 建议：仅当 `denied=true`（目标 AppID 明确出现在 `app_denied_tokens`）时归类为 `.picsAccessDenied` 并终止重试；若没有 token 且也没有明确拒绝，应归类为响应异常 / AppInfo 不可用，并按现有 deadline 尝试下一 CM 节点。不得把“未收到令牌”转化为绕过授权或强行使用未经授权的数据。
+- 当前 `testSteamPICSRequestAndResponseParsing` 覆盖了成功返回 token 和明确 denied 两种情况，但没有覆盖“既无 token 又无 denied 记录”的响应，也没有验证此类响应会继续尝试备用 CM 节点。
+
+### Depot 映射与其他响应边界复核
+
+- `SteamAppInfoParser.metadata()` 对 `depots.workshopdepot` 要求其为可解析的 UInt32；显式零值保留为 nil，非标量、非数字或越界值会作为 malformed KeyValues 拒绝。若该 Depot 的数字记录存在，会继续解析其 manifests；branch key 顺序由解析器保留，resolver 只用 AppInfo 的 appBranches 判断作者快照兼容范围。本轮没有发现新的 Workshop Depot 数值映射错误。
+- PICS ProductInfo 按 requested AppID 过滤嵌套 app 记录；unknown_appids、missing_token、重复 buffer 冲突和 response_pending 均有显式处理。CM 收包仍按预期 message ID 与 jobIDTarget 关联，并限制响应片段数量和累计字节。本轮未发现新的跨请求响应串线。
+- 已登记的 AppID-as-depot fallback、PICS requested-ID filtering、冲突 buffer 拒绝、Protobuf 字段数量预算、CM uint32 截断转换、Depot Key 备用节点不足等既有问题均未重复登记。
+
+### 测试与执行边界
+
+- 本批核对了 `testSteamPICSRequestAndResponseParsing`、`testSteamAppInfoWorkshopDepotParser` 和相应 Smoke Test 入口；未发现覆盖“无 token 且未明确 denied”分支的断言。
+- 本批为静态代码路径与协议 schema 核对，没有执行 CI、模拟器或 iPad 实机测试；没有声称真实 Steam CM 返回了异常 AccessToken 响应。
+- 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
