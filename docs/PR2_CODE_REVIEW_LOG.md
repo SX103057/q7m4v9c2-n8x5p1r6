@@ -1656,3 +1656,45 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 第十九批已登记的“Protobuf 字段数量无上限”现象扩展到 Manifest 专用 reader；作为既有问题的范围补充，不重复计数。
 - 未发现独立的 length-delimited 越界或任意递归嵌套问题；未知字段跳过和 singular 字段最后值覆盖行为未发现新的语义错误。
 - 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
+
+
+## 2026-12-25 续审批次（三十六）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：`cb1fbeb621f8a982c68d1542ad42cf2f8cb24fb7`；base/main：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。写入前 PR 为 Draft / Open / Unmerged，GitHub 返回 mergeable=true。
+- 对照最后一次应用代码测试基线 `0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9`，写入前分支领先 36 个提交、落后 0 个提交；差异仍只有审查日志，应用源码未变化。
+- 本批继续检查 SteamPipe Chunk 的 CDN 下载、manifest `compressedLength` 使用、解码输入消费边界、私有 chunk store 和文件写入验证；同时复核下载循环的串行调度、重复遍历和取消检查。仅追加本日志，不修改应用代码或测试。
+
+### 下载与解码流程核对
+
+- `persistDepotPayload()` 先累计 `manifest.uniqueChunks` 的解压长度并做总预算检查，然后逐个调用 `fetchChunk(chunk.idHex)`；每次响应完成后执行 `SteamDepotChunkProcessor.decode()`，校验解压长度和 Adler32，再写入每次下载独有的临时 chunk store。文件组装逐块读取该临时目录中的数据，再次核对长度、Adler32、偏移连续性和可选文件 SHA-1。
+- 当前 Chunk 网络请求按顺序串行执行，一次只下载 / 解码并持久化一个 Chunk。它没有产生多个完整 Chunk 同时驻留内存的并发峰值；这符合当前磁盘缓存与 64 MiB 单 Chunk 限制的保守策略。本批没有把“尚未并发下载多个 Chunk”单独登记为缺陷。
+- 取消检查位于每次 Chunk 请求前后、下载字节流读取过程中、解码前后及文件组装循环中；没有发现取消后继续启动下一个 Chunk 的路径。
+- 第三十五批发现的 `manifest.uniqueChunks.count` 热循环重复重建仍然存在：该计算属性每次访问都会重新构建 Set 与结果数组；本轮不重复计数。其余预算、临时目录和文件写入路径没有发现新的独立调度缺陷。
+
+### 新增发现
+
+#### P3 — 下载后的 Chunk 长度没有与 Manifest 的 compressedLength 核对
+
+- Manifest parser 的 `parseChunk()` 会解析 `cb_compressed` 到 `SteamDepotChunk.compressedLength`，并要求该值大于零；但该字段只作为元数据保存，没有进入网络下载结果校验。
+- `persistDepotPayload()` 的 `fetchChunk` 闭包只传递 Chunk ID；收到 CDN 返回的 `Data` 后，直接交给 `SteamDepotChunkProcessor.decode()`。解码器虽然接收完整的 `SteamDepotChunk`，实际只检查 `uncompressedLength`、格式、解压后的字节数和 Adler32，没有读取 `compressedLength`。
+- `downloadChunkPayload()` 对响应只检查 HTTP 状态及通用 `maximumChunkBytes`（默认 64 MiB），`boundedResponse()` 也只按统一上限增量收集数据；两者都没有将实际响应字节数与该 Chunk 自己的 Manifest `compressedLength` 比较。因此，一个长度与 Manifest 声明不一致、但仍在 64 MiB 通用上限内的 HTTP 2xx body 可以进入解码器；如果其 VZip 流含可被解码器忽略的尾随压缩字节，解压输出长度和 Adler32 仍可能通过，最终接受该非规范长度的传输内容。
+- 相关 VZip C wrapper `Vendor/CLZMA/lzma_wrapper.c` 将 `input_size` 传入 `LzmaDecode()`，但返回后只检查结果码与 `output_size == destination_capacity`，没有检查 `input_size` 是否已全部消费；调用使用 `LZMA_FINISH_ANY`。因此它不能替代 Manifest `compressedLength` 的精确输入长度校验。
+- SteamKit 的 CDN `DownloadDepotChunkAsync` 明确把响应 Content-Length 与 `chunk.CompressedLength` 比较；如果响应没有 Content-Length，则仍以 Manifest 的 CompressedLength 作为预期读取长度，并检查实际读入字节数是否相同。参考实现：https://github.com/SteamRE/SteamKit/blob/master/SteamKit2/SteamKit2/Steam/CDN/Client.cs（约第 255–307 行）。
+- 本轮没有观察到真实 CDN 返回长度不匹配的 Chunk，也没有构造并实测一个带合法 VZip 输出及尾随字节的响应。因此这是对 Manifest 声明完整性和无效 CDN payload 接受边界的静态发现，定为条件性 P3，而不是已发生的文件内容损坏。
+- 建议在下载成功后、进入解码前，要求实际响应字节数严格等于 `chunk.compressedLength`；对缺失 Content-Length 的响应也应以流实际收集字节数作同样比较。若发生不匹配，应将该 CDN 候选标记为无效，并结合第三十二批已记录的 2xx 内容校验失败问题，在有界候选循环内尝试下一健康 CDN；取消、明确授权拒绝、响应超限和本地存储错误仍应保持终止语义。同步让 VZip wrapper 检查 decoder 消费的输入长度，并增加实际 HTTP body 长短不符、带尾随字节的 VZip fixture、无 Content-Length 的 chunked 响应长度不符等测试。
+
+### 测试覆盖核对
+
+- `testRawChunkDecodeAndChecksum()` 与 VZip / VZstd / ZIP 解码 fixtures 覆盖输出长度、格式及 Adler32 / CRC；构造的 `SteamDepotChunk.compressedLength` 多数只是 fixture 元数据，解码断言没有验证它与输入数据长度一致。
+- Steam CDN 相关现有测试覆盖候选 URL 与 redirect policy；没有找到 Mock HTTP 测试验证 Chunk body 实际字节数必须等于 Manifest `compressedLength`，也没有 found VZip 解码器拒绝已完整产生输出但仍留下未消费尾随输入的测试。
+- 现有 `boundedResponse()` 逐字节增量读取响应，并在超过统一最大字节数时取消请求；这提供了硬上限，但不等价于对每个 Chunk 的 Manifest 长度做精确校验。本批没有对该逐字节收集路径作性能基准，因此不另行登记性能缺陷。
+- 本批只进行了源码和现有 Smoke Test 静态审查，没有运行 CI、模拟器或 iPad 实机测试。
+
+### 本批结论
+
+- 本轮新增 1 项条件性 P3：Chunk CDN 响应实际长度未与 Manifest `compressedLength` 核对，且 VZip 包装层没有确认压缩输入全部消费。
+- 第三十二批记录的“HTTP 2xx 但 payload 校验失败不会切换备用 CDN”仍然成立；本轮只补充新的、具体的 compressedLength 校验缺口，不重复登记候选节点回退本身。
+- 第三十五批记录的 `uniqueChunks.count` 重复重建 P2、Manifest field number 上限 P3 和 Protobuf 字段数量预算缺口均继续存在，不重复计数。
+- 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
