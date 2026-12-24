@@ -1343,3 +1343,53 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 
 - 新增 1 项条件性 P3：Steam CM heartbeat 的 send_reply 在多个接收路径中只按 == 1 判断，非零非 1 的 bool 编码会漏发心跳回复。
 - PICS 字段 wire type 兼容处理本身未发现新的独立缺陷；Round 26 的 PICS bool 错误解释继续保持原登记，不重复增加条目。
+
+
+## 2026-12-25 续审批次（二十八）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：0e80e42b2ea318d1a70c62dc87a2c6fcdc97deee；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 28 个提交、落后 0 个提交；差异文件只有本审查日志，应用源码未变化。
+- 本批只读复核匿名 / 账号 CM LogOnResponse 接收、账号会话验证候选节点循环、LogOnResponse EResult schema、PICS 匿名登录入口，以及 Smoke Test 中已有登录 / Multi 包 fixture。仅追加本日志，不修改应用源码。
+
+### 新增发现
+
+#### P3 — CM LogOnResponse 的 TryAnotherCM / ServiceUnavailable 被当作最终认证拒绝，未尝试备用节点
+
+- Steam 的 CMsgClientLogonResponse.eresult 为 optional int32；Steam EResult 中 TryAnotherCM（48）与 ServiceUnavailable（20）表示当前 CM 节点不适合继续处理，应标记该节点并尝试其他 CM，而不是将其等同于账号凭证被拒绝（schema：https://github.com/SteamTracking/Protobufs/blob/master/steam/steammessages_clientserver_login.proto；参考实现：https://github.com/SteamRE/SteamKit/blob/master/SteamKit2/SteamKit2/Steam/CMClient.cs）。
+- 当前 receiveAuthenticatedLogon() 对任何 resultCode != 1 都抛出 .authenticatedLogonRejected；verifyAccountSession() 的 candidate loop 又对这个错误直接 throw，因此即使还有其他 CM 候选，也不会继续尝试。
+- 匿名路径同样存在：receiveAnonymousLogon() 把任何非 OK EResult 转成 .anonymousLogonRejected；requestWorkshopDepotMetadata() 对该错误直接终止整个 PICS AppInfo 查询，不会尝试下一个 CM candidate。
+- SteamKit 的 CMClient.HandleLogOnResponse() 对 EResult.TryAnotherCM 或 EResult.ServiceUnavailable 会把当前 endpoint 标记为 ServerQuality.Bad；HandleLoggedOff() 对相同结果也执行节点降级处理。当前下载器没有在登录响应这一阶段实现对应的区分。
+- 因而，当第一候选 CM 暂时不能提供服务、但下一候选可用时，当前账号验证或匿名 PICS 查询仍会失败退出。正确边界应当是：48 和 20 按当前 CM 节点失败处理，在总时间预算内尝试下一候选；真正的凭证/授权拒绝继续终止，不能用换节点绕过访问控制。
+- 本批没有观察到 Steam 真实登录响应返回 48 / 20；这是由登录接收逻辑、候选循环和参考实现对照确认的条件性可用性缺陷。Round 24 登记的是已登录后的 PICS ProductInfo service response 阶段；本项发生在 LogOnResponse 会话建立阶段，属于另一条实际调用路径，二者不重复。
+
+#### P3 — CM LogOnResponse 的 eresult 使用 first-wins，异常重复字段可能把拒绝响应判成登录成功
+
+- Steam schema 将 CMsgClientLogonResponse.eresult 定义为 optional int32 singular field 1，默认值为 2；它不是 repeated 字段（schema：https://github.com/SteamTracking/Protobufs/blob/master/steam/steammessages_clientserver_login.proto）。
+- Protobuf 官方规则规定：同一个 singular numeric field 在 wire bytes 中重复出现时，后一个值生效（last one wins；https://protobuf.dev/programming-guides/encoding/#last-one-wins）。
+- receiveAuthenticatedLogon() 与 receiveAnonymousLogon() 都用 SteamProtobufMessage.firstVarint(1, in: fields) 读取 eresult。该 helper 返回第一个 varint，而不是最后一个。
+- 如果异常响应先包含 eresult=1（OK），后包含 eresult=某个拒绝结果，当前代码会读取第一个 1 并继续；随后只检查 header 中 sessionID 非零，账号路径再检查 header SteamID 非零，就可能将协议标准语义下的拒绝响应当作成功登录。匿名路径也会因同样的 eresult 读取方式接受该结果。
+- 这属于异常 / 冲突重复字段下的认证结果判定风险；没有证据证明真实 Steam CM 会发送重复且冲突的 eresult，也没有实际登录绕过或错误会话的观察记录。定为条件性 P3。
+- 建议对登录授权结果采用正确 last-wins 规则，或对重复 eresult 明确拒绝；更保守的认证入口可直接拒绝同一 singular eresult 字段重复出现。不得静默使用 first-wins。应分别为 OK→拒绝、拒绝→OK 两种重复顺序添加 fixture，确保认证行为符合既定策略。
+- 现有 Smoke Test 覆盖 authenticated LogOn 请求包构造，以及 Multi 包内单一 EResult.OK / cell_id 响应的解包；没有调用 receiveAuthenticatedLogon() / receiveAnonymousLogon() 的入站判定测试，也没有重复 eresult fixture。Round 25 的 first-wins finding 原先针对 PICS 嵌套 AppToken / AppInfo singular 字段；本项补充确认同一个 helper 还用于 CM 登录认证门槛，影响面更敏感，但不重复计算底层 firstVarint 机制的根因。
+
+### 其他会话建立边界复核
+
+- 账号验证拿到成功 LogOnResponse 后，要求 header clientSessionID 非零、steamID 存在且非零；匿名登录至少要求 clientSessionID 非零，steamID 缺失时使用匿名 SteamID。没有发现空 sessionID 被当作成功会话的路径。
+- 账号登录请求会在初始 header 使用 zero-account Desktop SteamID；已保存的 steamID64 不会被放进初始登录 header。对应测试验证了首次与已有 SteamID 两种 session fixture 的发包行为。
+- LoggedOff 在登录等待期间会被转换为认证拒绝 / 服务错误；本轮关注的 TryAnotherCM / ServiceUnavailable 分类问题已包含这一类 LoggedOff EResult 路径，没有另行拆分重复记录。
+- LogOnResponse 的 cell_id 仍经 UInt32(truncatingIfNeeded:) 转换。CM header clientSessionID 的相同 UInt32 截断风险已在既有审查条目中登记，本轮没有重复增加同根因条目。
+
+### 测试与执行边界
+
+- Smoke Test 有 authenticated LogOn request packet fixture 和带单一 EResult.OK 的 Multi expansion fixture；没有登录响应入站状态机测试、备用节点切换测试，也没有重复 eresult 的 last-wins / reject fixture。
+- 本批为 Swift 调用链、协议 schema、Protobuf 官方语义与 SteamKit 参考行为的静态复核，没有执行 CI、模拟器或 iPad 实机测试；没有声称真实 Steam 返回过这些异常结果。
+- 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged。应用源码、main、分支名、仓库权限及可见性均未修改。
+
+### 本批结论
+
+- 新增 2 项条件性 P3：LogOnResponse 的 TryAnotherCM / ServiceUnavailable 会提前终止备用 CM 节点尝试；LogOnResponse.eresult 的 first-wins 解析可能在冲突重复字段下把拒绝响应当成登录成功。
+- 第二项与 Round 25 同属 firstVarint 对 Protobuf singular field 的解析语义问题，本轮明确记录其对登录认证门槛的额外影响；不是另一套独立 parser 根因。
+- 本批为静态审查，没有运行 CI、模拟器或 iPad 实机测试。
+- 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged。应用源码、main、分支名、仓库权限及可见性均未修改。
