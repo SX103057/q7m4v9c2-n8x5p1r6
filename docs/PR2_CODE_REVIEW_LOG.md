@@ -893,3 +893,74 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 本轮没有新增可独立确认的 P2 / P3 缺陷；此前已记录的整任务缺少绝对 deadline、Depot 多文件崩溃非原子提交和 QR 登录重试 Task 生命周期问题仍需单独处理，不因本轮复核而视为解决。
 - 后续审查可转向来源请求响应与模型绑定边界，特别是 Steam CM / Supply Station 协议数据在进入 UI、缓存与历史状态之前的身份一致性和异常响应处理。
 - 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
+
+
+## 2026-12-25 续审批次（十八）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：`b9b64de562ccb0f6f3ef75ee30d59c855417bbb1`；base/main：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。写入前 PR 为 Draft / Open / Unmerged，GitHub 返回 mergeable=true。
+- 对照最后一次应用代码测试基线 `0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9`，写入前分支领先 18 个提交、落后 0 个提交；差异仍只有本审查日志，应用源码未变化。
+- 本批只读检查 `SteamCMPublishedFileDetailsParser`、`SteamCMWorkshopQueryParser`、Steam CM 详情/依赖/预览调用方，以及 `SupplyStationAPIClient` 的 catalog / item / descriptor / token 解析与相关 Smoke Tests。重点关注请求标识绑定、重复响应身份和远端数值边界。仅追加本日志，不修改应用源码。
+
+### 身份与异常响应核查
+
+#### P3 — Steam CM 工坊响应未强制 PublishedFileID 在单个响应中唯一
+
+- `SteamCMPublishedFileDetailsParser.parse()` 遍历响应中的每个 detail field 并逐条追加结果；它要求每条记录包含 PublishedFileID，但没有用 Set 检查同一个响应是否重复返回同一 ID，也没有比较重复记录内容是否完全一致。
+- `SteamCMWorkshopQueryParser.parse()` 同样逐条追加结果，没有去重或拒绝重复 PublishedFileID。生成的 `SteamWorkshopBrowseItem.id` 直接等于 PublishedFileID，因此重复记录会把相同 SwiftUI Identifiable ID 带入列表。
+- 详情调用方的取舍还不一致：`requestWorkshopItemDetails()` / `requestWorkshopRequiredItems()` 使用 `first(where:)` 取第一条匹配记录；`requestWorkshopPreviewURLs()` 则遍历全部返回项并写入同一个字典键，若重复则后出现的预览会覆盖先前结果。若服务端意外返回同 ID、不同字段的重复记录，详情内容与预览结果可能来自不同记录；Browse 列表还可能产生重复行 identity。
+- 这不是已发现的跨任务/跨来源串线：请求仍以 PublishedFileID 区分；当前没有实际 Steam CM 日志证明服务端返回过重复记录。本项是对畸形或异常响应缺少一致性拒绝策略，定级 P3。
+- 建议：在 CM details 与 QueryFiles parser 中对每个响应建立 ID 集合；相同 ID 第二次出现时，若记录完全相同可选择明确去重，否则抛 malformedProtobuf。对 QueryFiles 还可将重复 PublishedFileID 作为 malformed response，避免相同 Identifiable ID 进入 SwiftUI。补充重复 ID 完全相同与字段冲突两类 fixture，验证解析器行为确定且一致。
+
+#### P3 — 远端分页/总数数值缺少溢出保护，畸形响应可能触发运行时整数陷阱
+
+- `SteamCMWorkshopQueryParser.parse()` 从 protobuf field 1 读取 UInt64 total 后直接执行 `Int(...)`。若错误或恶意 CM 响应提供大于 `Int.max` 的 varint，Swift 的非精确整数转换会触发运行时陷阱，而不是返回解析错误。
+- `SupplyStationCatalogPage.parse()` 的 page、pageSize 分别经 `Int(text)` 转换；字符串超出 Int 范围会变成 nil，但代码没有验证二者为正数或处于合理上限。随后当未提供 totalPages、且存在 totalCount 时，计算 `Int64(page) * Int64(pageSize)`，两个可表示的较大整数相乘仍可能溢出并触发运行时整数陷阱。此计算即使响应提供了 `hasNextPage`，也会先计算 `derivedHasNext`。
+- 这两处均由远端响应字段控制；在异常数值进入解析器时，可能导致应用崩溃，而不是按 invalidResponse / malformedProtobuf 失败关闭。当前 Steam 请求页码在调用前限制为 1...1000，Supply Station 请求参数也限制 page/pageSize，但这些限制没有用于验证响应体返回的 page/pageSize/total。
+- 定级 P3：需要上游返回异常数值，未观察到真实响应触发，也未在本轮执行崩溃复现。
+- 建议：Steam 的 UInt64 total 使用 checked conversion（如 `Int(exactly:)`），不可表示时返回 malformedProtobuf；Supply Station 对返回 page/pageSize/totalPages 做正值与合理上限检查，并使用 `multipliedReportingOverflow` / `addingReportingOverflow` 或避免乘法的安全比较。加入 `Int.max + 1` protobuf total，以及两个可表示但乘积溢出的 page/pageSize fixture，断言抛出格式错误而不是陷阱。
+
+### 已核实的正常保护
+
+- Supply Station descriptor 在 decode 后调用 `validated(for:publishedFileID:)`，要求响应 AppID 和 PublishedFileID 与请求完全一致，并检查 expiry、DIRECT / UGC 必需字段、32-byte depot key 和 HTTPS endpoints。
+- Supply Station catalog 的每个 item 都要求正数 PublishedFileID；catalog fetch 会传入 expectedAppID，过滤 AppID 不匹配记录；单项详情额外比较返回 AppID 和 PublishedFileID 与请求值。
+- Supply Station CDN token 要求返回 origin 与预先验证的 endpoint origin 相同，且 token 包含有效且未过期的 `expiration_time`。
+- Steam CM 单项详情调用会再次检查响应 PublishedFileID 与请求值完全相等，并要求 result=1；Steam API fallback 缺少该检查是早先已登记的 Round 5 P3，本轮未重复计数。
+- PICS AppInfo / PackageInfo 已按 requested ID 过滤，且同一响应中重复 buffer 内容冲突会被拒绝。该既有保护没有扩展到 PublishedFileDetails / QueryFiles parser，这正是本批重复身份发现的边界。
+- 本轮没有发现 Supply Station descriptor / catalog item 把不匹配的 AppID / PublishedFileID 直接交给下载执行器的新路径，也没有发现 CDN token 可被绑定到其他 origin 的新路径。
+
+### 测试覆盖核对
+
+- `testSteamCMWorkshopQueryRequestAndResponse` 只构造一条 QueryFiles detail，未覆盖重复 PublishedFileID，也未覆盖 field 1 total 超过 Int.max。
+- `testSteamCMPublishedFileDetailsParser` 只构造一条详情记录，未覆盖重复 ID、重复 ID 内容冲突。
+- `testSupplyStationCatalogPageParsing` 覆盖正常分页、错误 envelope、错误 AppID 和非法 PublishedFileID，但没有测试响应分页字段为负数、极大值或乘法溢出。
+- 本轮为代码静态审查与测试断言核对，没有执行 CI、模拟器或 iPad 实机测试；未声称线上响应异常或崩溃已复现。
+
+### 既有问题状态
+
+- P2：下载历史容量策略会阻止新任务；需要产品层面明确文件保留/删除意图。
+- P2：Steam Depot 多文件发布无法保证进程崩溃/断电时整目录原子提交。
+- P2：下载管线缺少覆盖整项任务的统一绝对 deadline。
+- P2：启动恢复在恢复成功前设置 didRestoreTaskState，历史读取错误可能导致误标 interrupted 且同一页面生命周期不再自动重试。
+- P2：Supply Station UGC per-task redirect policy 未显式传入 same-origin 策略。
+- P2：Depot Key CM 目录失败缺少备用回退、上层吞并拒绝错误。
+- P2：公开 SteamPipe 在 HTTPS 失败后回退 HTTP 的内容真实性风险，仍待产品决策。
+- P2：Steam 二维码登录失败后重试使用未受 sheet 生命周期管理的 Task。
+- P3：前置流程卡片可能因终态任务记录被回收而永久显示等待。
+- P3：前置计划对“本地已存在”的判断是静态快照；历史/文件删除后计划状态不刷新。
+- P3：计划达到 10 项后无条件淘汰最早快照；活动流程可能失去分组追踪。
+- P3：历史删除 journal 经历史刷新恢复时，没有同步协调 completed 任务记录和导出 ZIP。
+- P3：依赖图最大 100 个前置与任务账本默认 100 条记录不匹配；最坏情况下前置全部入队后父 Mod 入队失败。
+- P3：不同历史记录可能引用同一个相对路径；删除其中一条可能删除另一条仍引用的文件，当前生产 handler 的独立目录机制未显示正常触发路径。
+- P3：Steam Web API 详情 fallback 未核对返回 PublishedFileID。
+- P3：Manifest Signature section 缺失 / 重复未校验。
+- P3：CM uint32 字段使用 truncating conversion。
+- P3：VBKV CRC32 未验证。
+- 本轮新增 2 项条件性 P3：Steam CM PublishedFileDetails / QueryFiles 响应没有强制 PublishedFileID 唯一；Steam CM / Supply Station 远端分页数字存在未防护的整数转换或乘法溢出路径。
+
+### 本批结论
+
+- Supply Station descriptor、单项详情、catalog AppID 过滤及 CDN token origin 绑定具有明确校验；Steam CM 单项详情也会核对请求 PublishedFileID。本轮没有发现这些既有身份校验被绕过的新调用路径。
+- 新增两项属于异常响应解析健壮性：重复 Steam CM IDs 可能造成不一致或 UI 重复 identity；超范围 / 极端分页数值可能触发运行时整数陷阱。均为静态确认，不代表真实 Steam 或补给站已返回此类数据。
+- 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
