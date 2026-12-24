@@ -1126,3 +1126,47 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 本轮确认的重点不是凭证暴露，而是历史文档把旧仓库路径、旧 Actions / artifact 链接和当前仓库身份串成了可公开追踪关系。
 - 新增 1 项 P2：旧仓库路径被 GitHub 永久重定向到当前公开仓库，多个历史文档又显式保留该路径，直接削弱仓库改名带来的低可发现性。
 - 本轮没有修改 README、项目上下文、日期补记、工作流、Info.plist 或工程设置；只追加审查日志。PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。
+
+
+## 2026-12-25 续审批次（二十二）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：`3850535d6903898802566af226c0809b669cc47f`；base/main：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。写入前 PR 为 Draft / Open / Unmerged，GitHub 返回 mergeable=true。
+- 对照最后一次应用代码测试基线 `0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9`，写入前分支领先 22 个提交、落后 0 个提交；差异仍只有审查日志，应用源码未变化。
+- 本批只读复核 `DownloadArchiveExporter`、`DownloadArchiveExportRegistry`、`ContentView` 导出/删除竞态、`DownloadHistoryStore` 路径解析、`DownloadManager` DIRECT 写入与重定向策略，以及相关 Smoke Tests。仅追加本日志，不修改应用源码。
+
+### 新增发现
+
+#### P3 — Supply Station DIRECT 描述符允许空 fileName，空字符串会压过 HTTP 文件名兜底
+
+- `SupplyStationDescriptor.init(from:)` 对 `fileName` 只要求 JSON 值可以解码为 String；`validated(for:publishedFileID:)` 的 DIRECT 分支只核对 directURL 为有效 HTTPS URL，没有要求 `fileName` 非空或经过文件名规范化。
+- `SupplyStationDownloadTaskHandler.execute()` 的 DIRECT 分支总是将 `descriptor.source.fileName` 作为 `suggestedFileName` 传入 `DownloadManager.download()`，即使该字符串为空。
+- `DownloadProgressDelegate.didCompleteWithError()` 采用 `suggestedFileName ?? response?.suggestedFilename ?? fallbackFileName`。Swift 的 nil-coalescing 只会对 nil 回退；空字符串仍会优先于 HTTP Content-Disposition 推导出的 `response.suggestedFilename` 和 URL path filename。随后该值才经过 `URL(fileURLWithPath:).lastPathComponent` 处理，不能保证得到有效普通文件名。
+- 因而，若服务返回的 DIRECT descriptor 中 `fileName=""`（或只含路径分隔符等无法形成有效文件名的值），即使下载响应提供了正常文件名，也可能由于 descriptor 的非 nil 空值压制回退，导致最终目标名无效或文件移动失败。
+- 本轮没有观察到真实 Supply Station DIRECT descriptor 返回空文件名；现有实机验证记录也尚未证明 Supply Station DIRECT 的真实文件下载成功。因此这是服务异常/边界数据下的条件性可用性风险，定级 P3，不代表已发生真实下载故障。
+- 建议：DIRECT descriptor 验证时拒绝空白 fileName，或在任务 handler 传入前把经 trim 后为空的名称转换为 nil；下载器还应把空白 suggestedFileName 视为无效候选，继续采用 HTTP suggestedFilename / URL path fallback。增加 fixture：空 fileName + 有效 Content-Disposition 时下载仍成功，并验证路径分隔符、点目录名称不会被当作最终普通文件名。
+
+### ZIP 导出与删除边界复核
+
+- `DownloadArchiveExporter.createArchive()` 限制源文件数、单文件名长度、ZIP32 文件大小/偏移/中央目录尺寸和总源 payload（默认 2 GiB）；拒绝不安全相对路径、不同下载目录混合、ZIP 内重名、符号链接和非普通文件。
+- 导出前对所有源文件计算大小与 CRC32；写入阶段流式复制并再次核对字节数与 CRC32。正常抛错路径关闭句柄并删除不完整 ZIP；没有发现 ZIP header / central directory 长度或偏移计算的新问题。
+- `ContentView.exportDownloadHistoryEntry()` 在独立 detached task 中生成 ZIP；返回主 actor 后会再次检查所属 history entry 是否仍存在，不存在时删除已完成 ZIP 而不注册分享 URL。主 actor 上的检查与 registry 写入之间没有 await，正常同一 UI 会话中的删除操作无法插入该同步区间。
+- 既有的“进程终止/崩溃时可能留下临时 ZIP”仍属于 Round 14 已登记的 P3 orphan cleanup 问题；本批没有发现独立的新 crash-consistency 缺陷，不重复登记。导出目前没有用户可见的取消入口，因此不把“无取消按钮”单独作为缺陷。
+- `DownloadHistoryStore.existingFileURL()` 对相对路径逐级使用 lstat，要求中间组件为真实目录、最终组件为普通文件，并拒绝 Documents 外路径和 symlink。历史删除使用 journal 与非递归目录清理。本轮没有发现新的路径逃逸或跨条目删除路径；检查仍属于静态分析，不代表消除了所有并发 TOCTOU 风险。
+
+### DIRECT 下载边界复核
+
+- `DownloadProgressDelegate` 只接受 HTTP 2xx；拒绝 206 partial content；若服务端提供 Content-Length，会与 descriptor fileSizeBytes 比对并检查下载上限；逐段接收时也执行累计字节上限；结束时再次比对 descriptor 声明的大小。
+- 下载写入任务独立的 `.workshop-download-<UUID>.part` staging 文件；错误、超限、取消或最终移动失败时删除 staging。取消传播给 URLSession task，调用方在返回后再次检查 cancellation，若刚好在完成后取消则删除已提交文件。
+- DIRECT 的调用方显式使用 `.sameOriginHTTPS`；重定向策略检查 HTTPS、主机和有效端口，并拒绝 URL userinfo。其他 Steam 直链路径使用各自 HTTPS-only 策略。
+- 已有本地 HTTP probes 覆盖 Content-Length 与 chunked 响应的精确上限/超限、进度、取消、404、206、Content-Length 不匹配和 staging 清理。重定向策略 smoke test 覆盖同源 HTTPS、跨主机、降级、userinfo 和非默认端口。
+- Direct probe 的 suggested filename fixture 含 `../`，测试确认目录前缀被剥离、最终文件仍保存在 Downloads 下；但没有覆盖 descriptor fileName 为 nil/空白时的 Supply Station handler 集成行为，也没有覆盖来自 Content-Disposition 的空值回退边界。
+
+### 本批结论
+
+- ZIP 导出在正常执行期间的结构、来源目录、路径、容量和完整性检查总体完整；并发删除后的分享注册也有二次存在性检查。既有崩溃后临时 ZIP 清理问题仍未修复。
+- DIRECT 下载的 HTTPS 重定向、HTTP 响应类型、文件大小、进度、取消和 staging 清理已有针对性保护。
+- 新增 1 项条件性 P3：Supply Station DIRECT descriptor 允许空 fileName，非 nil 空字符串会阻断下载器回退到 HTTP/URL 建议文件名。
+- 本批为静态代码与 Smoke Test 覆盖核对，没有执行 CI、模拟器或 iPad 实机测试；没有声称真实 DIRECT 空文件名场景已发生。
+- 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
