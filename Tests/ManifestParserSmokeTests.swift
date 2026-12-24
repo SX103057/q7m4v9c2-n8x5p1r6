@@ -107,100 +107,101 @@ private final class SupplyStationTestFileManager: FileManager {
 enum ManifestParserSmokeTests {
     private static let liveSupplyStationMaximumOutputBytes: UInt64 = 32 * 1024 * 1024
     private static let liveSupplyStationMaximumChunkBytes = 8 * 1024 * 1024
+    private static let skipSmokeTests = CommandLine.arguments.contains("--skip-smoke-tests")
 
     static func main() async throws {
-        if !CommandLine.arguments.contains("--skip-smoke-tests") {
-            try runSmokeTest("testValidManifestAndUnknownFields") { try testValidManifestAndUnknownFields() }
-            try runSmokeTest("testSteamAES256ECBVector") { try testSteamAES256ECBVector() }
-            try runSmokeTest("testVZstdDecompressionAndAdler32") { try testVZstdDecompressionAndAdler32() }
-            try runSmokeTest("testVZstdRejectsCorruptionAndWrongLength") { try testVZstdRejectsCorruptionAndWrongLength() }
-            try runSmokeTest("testVZipDecompressionAndAdler32") { try testVZipDecompressionAndAdler32() }
-            try runSmokeTest("testVZipRejectsCorruptionAndWrongLength") { try testVZipRejectsCorruptionAndWrongLength() }
-            try runSmokeTest("testRawChunkDecodeAndChecksum") { try testRawChunkDecodeAndChecksum() }
-            try runSmokeTest("testEncryptedManifestFilenameDecryption") { try testEncryptedManifestFilenameDecryption() }
-            try runSmokeTest("testFileAssemblyAndSHA1") { try testFileAssemblyAndSHA1() }
-            try runSmokeTest("testFileAssemblyRejectsInvalidChunks") { try testFileAssemblyRejectsInvalidChunks() }
-            try runSmokeTest("testVerifiedFileWriterAndCollisionProtection") { try testVerifiedFileWriterAndCollisionProtection() }
-            try runSmokeTest("testTransactionalDepotWriter") { try testTransactionalDepotWriter() }
-            try runSmokeTest("testDiskBackedDepotWriter") { try testDiskBackedDepotWriter() }
-            try runSmokeTest("testManifestDirectoryEntries") { try testManifestDirectoryEntries() }
-            try runSmokeTest("testDepotDownloadProgressValues") { try testDepotDownloadProgressValues() }
-            try runSmokeTest("testDownloadHistoryStore") { try testDownloadHistoryStore() }
-            try runSmokeTest("testDownloadHistoryDeletionRecovery") { try testDownloadHistoryDeletionRecovery() }
-            try runSmokeTest("testDownloadPrerequisiteResolver") { try testDownloadPrerequisiteResolver() }
-            try await runAsyncSmokeTest("testWorkshopPrerequisiteGraphExpansion") { try await testWorkshopPrerequisiteGraphExpansion() }
-            try await runAsyncSmokeTest("testWorkshopPrerequisiteGraphGlobalDeadline") { try await testWorkshopPrerequisiteGraphGlobalDeadline() }
-            try runSmokeTest("testDownloadHistoryLegacyVersionCompatibility") { try testDownloadHistoryLegacyVersionCompatibility() }
-            try runSmokeTest("testDownloadHistoryRevisionTokens") { try testDownloadHistoryRevisionTokens() }
-            try runSmokeTest("testDownloadArchiveExportRegistry") { try testDownloadArchiveExportRegistry() }
-            try runSmokeTest("testLiveSupplyStationProbeBounds") { try testLiveSupplyStationProbeBounds() }
-            try runSmokeTest("testLiveProbeOutputCleanup") { try testLiveProbeOutputCleanup() }
-            try runSmokeTest("testDownloadArchiveExporter") { try testDownloadArchiveExporter() }
-            try runSmokeTest("testDownloadTaskStore") { try testDownloadTaskStore() }
-            try runSmokeTest("testDownloadTaskCompletionRecovery") { try testDownloadTaskCompletionRecovery() }
-            try runSmokeTest("testCompletedTaskHistoryMatchesSource") { try testCompletedTaskHistoryMatchesSource() }
-            try runSmokeTest("testDownloadOutputDirectoryCleanup") { try testDownloadOutputDirectoryCleanup() }
-            try runSmokeTest("testPrerequisiteDownloadPlanStore") { try testPrerequisiteDownloadPlanStore() }
-            try await runAsyncSmokeTest("testDownloadTaskExecutorRegistry") { try await testDownloadTaskExecutorRegistry() }
-            try await runAsyncSmokeTest("testSteamHandlerRejectsInvalidTasksBeforeNetwork") { try await testSteamHandlerRejectsInvalidTasksBeforeNetwork() }
-            try runSmokeTest("testDownloadTaskExecutionErrors") { try testDownloadTaskExecutionErrors() }
-            try runSmokeTest("testWorkshopLocalizedDescriptionFallback") { try testWorkshopLocalizedDescriptionFallback() }
-            try runSmokeTest("testWorkshopRequiredItemsParser") { try testWorkshopRequiredItemsParser() }
-            try runSmokeTest("testSteamWorkshopItemInputParsing") { try testSteamWorkshopItemInputParsing() }
-            try runSmokeTest("testSteamAppInfoWorkshopDepotParser") { try testSteamAppInfoWorkshopDepotParser() }
-            try runSmokeTest("testSteamPICSRequestAndResponseParsing") { try testSteamPICSRequestAndResponseParsing() }
-            try runSmokeTest("testSteamCMPublishedFileVersionProtocol") { try testSteamCMPublishedFileVersionProtocol() }
-            try runSmokeTest("testSteamQRCodeAuthenticationProtocol") { try testSteamQRCodeAuthenticationProtocol() }
-            try runSmokeTest("testSteamCMDeadlineRemainingTime") { try testSteamCMDeadlineRemainingTime() }
-            try runSmokeTest("testUnsafePathsAreRejected") { try testUnsafePathsAreRejected() }
-            try runSmokeTest("testTruncatedManifestIsRejected") { try testTruncatedManifestIsRejected() }
-            try runSmokeTest("testCDNManifestCandidateURLs") { try testCDNManifestCandidateURLs() }
-            try runSmokeTest("testSteamCDNRedirectHandling") { try testSteamCDNRedirectHandling() }
-            try runSmokeTest("testCDNDirectoryResponseDecoding") { try testCDNDirectoryResponseDecoding() }
-            try runSmokeTest("testCDNAuthQueryPreserved") { try testCDNAuthQueryPreserved() }
-            try runSmokeTest("testSteamCMPacketRoundTripAndAnonymousFields") { try testSteamCMPacketRoundTripAndAnonymousFields() }
-            try runSmokeTest("testSteamCMServiceConnectionCandidates") { try testSteamCMServiceConnectionCandidates() }
-            try runSmokeTest("testSteamDepotKeyRequestPacket") { try testSteamDepotKeyRequestPacket() }
-            try runSmokeTest("testManifestAccessDeniedMessage") { try testManifestAccessDeniedMessage() }
-            try runSmokeTest("testWorkshopBrowseParserLegacyHTML") { try testWorkshopBrowseParserLegacyHTML() }
-            try runSmokeTest("testWorkshopBrowseParserValveSSR") { try testWorkshopBrowseParserValveSSR() }
-            try runSmokeTest("testWorkshopBrowseParserPaginationBoundaries") { try testWorkshopBrowseParserPaginationBoundaries() }
-            try runSmokeTest("testWorkshopDescriptionBBCodeFormatting") { try testWorkshopDescriptionBBCodeFormatting() }
-            try runSmokeTest("testWorkshopBrowseParserTags") { try testWorkshopBrowseParserTags() }
-            try runSmokeTest("testWorkshopBrowseSortParameters") { try testWorkshopBrowseSortParameters() }
-            try runSmokeTest("testWorkshopDescriptionHTMLFormatting") { try testWorkshopDescriptionHTMLFormatting() }
-            try runSmokeTest("testWorkshopOutputDirectoryName") { try testWorkshopOutputDirectoryName() }
-            try runSmokeTest("testDiagnosticLogRedaction") { try testDiagnosticLogRedaction() }
-            try runSmokeTest("testSteamWorkshopTransportErrorMessages") { try testSteamWorkshopTransportErrorMessages() }
-            try runSmokeTest("testSupplyStationDescriptorFixtures") { try testSupplyStationDescriptorFixtures() }
-            try runSmokeTest("testDirectDownloadRedirectPolicy") { try testDirectDownloadRedirectPolicy() }
-            try runSmokeTest("testSupplyStationAPIRequestURLs") { try testSupplyStationAPIRequestURLs() }
-            try runSmokeTest("testSupplyStationCatalogRequestURLs") { try testSupplyStationCatalogRequestURLs() }
-            try runSmokeTest("testSupplyStationCatalogPageParsing") { try testSupplyStationCatalogPageParsing() }
-            try runSmokeTest("testSteamWorkshopPreviewURLBatchParser") { try testSteamWorkshopPreviewURLBatchParser() }
-            try runSmokeTest("testSteamWorkshopPreviewFallbackMerge") { try testSteamWorkshopPreviewFallbackMerge() }
-            try runSmokeTest("testSupplyStationTokenIntegerExpiry") { try testSupplyStationTokenIntegerExpiry() }
-            try runSmokeTest("testSupplyStationDownloadSessionPaths") { try testSupplyStationDownloadSessionPaths() }
-            try runSmokeTest("testSupplyStationDescriptorRefreshIdentity") { try testSupplyStationDescriptorRefreshIdentity() }
-            try runSmokeTest("testSupplyStationTokenCacheExpiry") { try testSupplyStationTokenCacheExpiry() }
-            try await runAsyncSmokeTest("testSupplyStationUGCSessionRefreshesCDNToken") { try await testSupplyStationUGCSessionRefreshesCDNToken() }
-            try await runAsyncSmokeTest("testSupplyStationUGCHandlerEndToEndWithMockHTTP") { try await testSupplyStationUGCHandlerEndToEndWithMockHTTP() }
-            try await runAsyncSmokeTest("testSupplyStationUGCRejectsContentChangeDuringRefresh") { try await testSupplyStationUGCRejectsContentChangeDuringRefresh() }
-            try await runAsyncSmokeTest("testSupplyStationUGCHandlerCancelsInFlightChunkRequest") { try await testSupplyStationUGCHandlerCancelsInFlightChunkRequest() }
-            try await runAsyncSmokeTest("testSupplyStationUGCHandlerCleansUpFailedChunkTransfer") { try await testSupplyStationUGCHandlerCleansUpFailedChunkTransfer() }
-            try runSmokeTest("testSupplyStationAutomaticTaskMode") { try testSupplyStationAutomaticTaskMode() }
-            try await runAsyncSmokeTest("testSupplyStationHandlerRejectsInvalidTasksBeforeNetwork") { try await testSupplyStationHandlerRejectsInvalidTasksBeforeNetwork() }
-            try await runAsyncSmokeTest("testSupplyStationDirectHandlerEndToEndWithMockHTTP") { try await testSupplyStationDirectHandlerEndToEndWithMockHTTP() }
-            try await runAsyncSmokeTest("testSupplyStationDirectHandlerCleansUpFailedHTTPTransfer") { try await testSupplyStationDirectHandlerCleansUpFailedHTTPTransfer() }
-    
-            try runSmokeTest("testSteamCMPublishedFileDetailsParser") { try testSteamCMPublishedFileDetailsParser() }
-            try runSmokeTest("testSteamCMWorkshopQueryRequestAndResponse") { try testSteamCMWorkshopQueryRequestAndResponse() }
-            try runSmokeTest("testSteamCMRejectsMalformedInput") { try testSteamCMRejectsMalformedInput() }
-            try runSmokeTest("testSteamCMMultiExpansion") { try testSteamCMMultiExpansion() }
-            try runSmokeTest("testManifestZIPStoredAndDeflated") { try testManifestZIPStoredAndDeflated() }
-            try runSmokeTest("testManifestZIPRejectsCorruptCRC") { try testManifestZIPRejectsCorruptCRC() }
-            try runSmokeTest("testManifestZIPRejectsMultipleEntries") { try testManifestZIPRejectsMultipleEntries() }
-    
+        try runSmokeTest("testValidManifestAndUnknownFields") { try testValidManifestAndUnknownFields() }
+        try runSmokeTest("testSteamAES256ECBVector") { try testSteamAES256ECBVector() }
+        try runSmokeTest("testVZstdDecompressionAndAdler32") { try testVZstdDecompressionAndAdler32() }
+        try runSmokeTest("testVZstdRejectsCorruptionAndWrongLength") { try testVZstdRejectsCorruptionAndWrongLength() }
+        try runSmokeTest("testVZipDecompressionAndAdler32") { try testVZipDecompressionAndAdler32() }
+        try runSmokeTest("testVZipRejectsCorruptionAndWrongLength") { try testVZipRejectsCorruptionAndWrongLength() }
+        try runSmokeTest("testRawChunkDecodeAndChecksum") { try testRawChunkDecodeAndChecksum() }
+        try runSmokeTest("testEncryptedManifestFilenameDecryption") { try testEncryptedManifestFilenameDecryption() }
+        try runSmokeTest("testFileAssemblyAndSHA1") { try testFileAssemblyAndSHA1() }
+        try runSmokeTest("testFileAssemblyRejectsInvalidChunks") { try testFileAssemblyRejectsInvalidChunks() }
+        try runSmokeTest("testVerifiedFileWriterAndCollisionProtection") { try testVerifiedFileWriterAndCollisionProtection() }
+        try runSmokeTest("testTransactionalDepotWriter") { try testTransactionalDepotWriter() }
+        try runSmokeTest("testDiskBackedDepotWriter") { try testDiskBackedDepotWriter() }
+        try runSmokeTest("testManifestDirectoryEntries") { try testManifestDirectoryEntries() }
+        try runSmokeTest("testDepotDownloadProgressValues") { try testDepotDownloadProgressValues() }
+        try runSmokeTest("testDownloadHistoryStore") { try testDownloadHistoryStore() }
+        try runSmokeTest("testDownloadHistoryDeletionRecovery") { try testDownloadHistoryDeletionRecovery() }
+        try runSmokeTest("testDownloadPrerequisiteResolver") { try testDownloadPrerequisiteResolver() }
+        try await runAsyncSmokeTest("testWorkshopPrerequisiteGraphExpansion") { try await testWorkshopPrerequisiteGraphExpansion() }
+        try await runAsyncSmokeTest("testWorkshopPrerequisiteGraphGlobalDeadline") { try await testWorkshopPrerequisiteGraphGlobalDeadline() }
+        try runSmokeTest("testDownloadHistoryLegacyVersionCompatibility") { try testDownloadHistoryLegacyVersionCompatibility() }
+        try runSmokeTest("testDownloadHistoryRevisionTokens") { try testDownloadHistoryRevisionTokens() }
+        try runSmokeTest("testDownloadArchiveExportRegistry") { try testDownloadArchiveExportRegistry() }
+        try runSmokeTest("testLiveSupplyStationProbeBounds") { try testLiveSupplyStationProbeBounds() }
+        try runSmokeTest("testLiveProbeOutputCleanup") { try testLiveProbeOutputCleanup() }
+        try runSmokeTest("testDownloadArchiveExporter") { try testDownloadArchiveExporter() }
+        try runSmokeTest("testDownloadTaskStore") { try testDownloadTaskStore() }
+        try runSmokeTest("testDownloadTaskCompletionRecovery") { try testDownloadTaskCompletionRecovery() }
+        try runSmokeTest("testCompletedTaskHistoryMatchesSource") { try testCompletedTaskHistoryMatchesSource() }
+        try runSmokeTest("testDownloadOutputDirectoryCleanup") { try testDownloadOutputDirectoryCleanup() }
+        try runSmokeTest("testPrerequisiteDownloadPlanStore") { try testPrerequisiteDownloadPlanStore() }
+        try await runAsyncSmokeTest("testDownloadTaskExecutorRegistry") { try await testDownloadTaskExecutorRegistry() }
+        try await runAsyncSmokeTest("testSteamHandlerRejectsInvalidTasksBeforeNetwork") { try await testSteamHandlerRejectsInvalidTasksBeforeNetwork() }
+        try runSmokeTest("testDownloadTaskExecutionErrors") { try testDownloadTaskExecutionErrors() }
+        try runSmokeTest("testWorkshopLocalizedDescriptionFallback") { try testWorkshopLocalizedDescriptionFallback() }
+        try runSmokeTest("testWorkshopRequiredItemsParser") { try testWorkshopRequiredItemsParser() }
+        try runSmokeTest("testSteamWorkshopItemInputParsing") { try testSteamWorkshopItemInputParsing() }
+        try runSmokeTest("testSteamAppInfoWorkshopDepotParser") { try testSteamAppInfoWorkshopDepotParser() }
+        try runSmokeTest("testSteamPICSRequestAndResponseParsing") { try testSteamPICSRequestAndResponseParsing() }
+        try runSmokeTest("testSteamCMPublishedFileVersionProtocol") { try testSteamCMPublishedFileVersionProtocol() }
+        try runSmokeTest("testSteamQRCodeAuthenticationProtocol") { try testSteamQRCodeAuthenticationProtocol() }
+        try runSmokeTest("testSteamCMDeadlineRemainingTime") { try testSteamCMDeadlineRemainingTime() }
+        try runSmokeTest("testUnsafePathsAreRejected") { try testUnsafePathsAreRejected() }
+        try runSmokeTest("testTruncatedManifestIsRejected") { try testTruncatedManifestIsRejected() }
+        try runSmokeTest("testCDNManifestCandidateURLs") { try testCDNManifestCandidateURLs() }
+        try runSmokeTest("testSteamCDNRedirectHandling") { try testSteamCDNRedirectHandling() }
+        try runSmokeTest("testCDNDirectoryResponseDecoding") { try testCDNDirectoryResponseDecoding() }
+        try runSmokeTest("testCDNAuthQueryPreserved") { try testCDNAuthQueryPreserved() }
+        try runSmokeTest("testSteamCMPacketRoundTripAndAnonymousFields") { try testSteamCMPacketRoundTripAndAnonymousFields() }
+        try runSmokeTest("testSteamCMServiceConnectionCandidates") { try testSteamCMServiceConnectionCandidates() }
+        try runSmokeTest("testSteamDepotKeyRequestPacket") { try testSteamDepotKeyRequestPacket() }
+        try runSmokeTest("testManifestAccessDeniedMessage") { try testManifestAccessDeniedMessage() }
+        try runSmokeTest("testWorkshopBrowseParserLegacyHTML") { try testWorkshopBrowseParserLegacyHTML() }
+        try runSmokeTest("testWorkshopBrowseParserValveSSR") { try testWorkshopBrowseParserValveSSR() }
+        try runSmokeTest("testWorkshopBrowseParserPaginationBoundaries") { try testWorkshopBrowseParserPaginationBoundaries() }
+        try runSmokeTest("testWorkshopDescriptionBBCodeFormatting") { try testWorkshopDescriptionBBCodeFormatting() }
+        try runSmokeTest("testWorkshopBrowseParserTags") { try testWorkshopBrowseParserTags() }
+        try runSmokeTest("testWorkshopBrowseSortParameters") { try testWorkshopBrowseSortParameters() }
+        try runSmokeTest("testWorkshopDescriptionHTMLFormatting") { try testWorkshopDescriptionHTMLFormatting() }
+        try runSmokeTest("testWorkshopOutputDirectoryName") { try testWorkshopOutputDirectoryName() }
+        try runSmokeTest("testDiagnosticLogRedaction") { try testDiagnosticLogRedaction() }
+        try runSmokeTest("testSteamWorkshopTransportErrorMessages") { try testSteamWorkshopTransportErrorMessages() }
+        try runSmokeTest("testSupplyStationDescriptorFixtures") { try testSupplyStationDescriptorFixtures() }
+        try runSmokeTest("testDirectDownloadRedirectPolicy") { try testDirectDownloadRedirectPolicy() }
+        try runSmokeTest("testSupplyStationAPIRequestURLs") { try testSupplyStationAPIRequestURLs() }
+        try runSmokeTest("testSupplyStationCatalogRequestURLs") { try testSupplyStationCatalogRequestURLs() }
+        try runSmokeTest("testSupplyStationCatalogPageParsing") { try testSupplyStationCatalogPageParsing() }
+        try runSmokeTest("testSteamWorkshopPreviewURLBatchParser") { try testSteamWorkshopPreviewURLBatchParser() }
+        try runSmokeTest("testSteamWorkshopPreviewFallbackMerge") { try testSteamWorkshopPreviewFallbackMerge() }
+        try runSmokeTest("testSupplyStationTokenIntegerExpiry") { try testSupplyStationTokenIntegerExpiry() }
+        try runSmokeTest("testSupplyStationDownloadSessionPaths") { try testSupplyStationDownloadSessionPaths() }
+        try runSmokeTest("testSupplyStationDescriptorRefreshIdentity") { try testSupplyStationDescriptorRefreshIdentity() }
+        try runSmokeTest("testSupplyStationTokenCacheExpiry") { try testSupplyStationTokenCacheExpiry() }
+        try await runAsyncSmokeTest("testSupplyStationUGCSessionRefreshesCDNToken") { try await testSupplyStationUGCSessionRefreshesCDNToken() }
+        try await runAsyncSmokeTest("testSupplyStationUGCHandlerEndToEndWithMockHTTP") { try await testSupplyStationUGCHandlerEndToEndWithMockHTTP() }
+        try await runAsyncSmokeTest("testSupplyStationUGCRejectsContentChangeDuringRefresh") { try await testSupplyStationUGCRejectsContentChangeDuringRefresh() }
+        try await runAsyncSmokeTest("testSupplyStationUGCHandlerCancelsInFlightChunkRequest") { try await testSupplyStationUGCHandlerCancelsInFlightChunkRequest() }
+        try await runAsyncSmokeTest("testSupplyStationUGCHandlerCleansUpFailedChunkTransfer") { try await testSupplyStationUGCHandlerCleansUpFailedChunkTransfer() }
+        try runSmokeTest("testSupplyStationAutomaticTaskMode") { try testSupplyStationAutomaticTaskMode() }
+        try await runAsyncSmokeTest("testSupplyStationHandlerRejectsInvalidTasksBeforeNetwork") { try await testSupplyStationHandlerRejectsInvalidTasksBeforeNetwork() }
+        try await runAsyncSmokeTest("testSupplyStationDirectHandlerEndToEndWithMockHTTP") { try await testSupplyStationDirectHandlerEndToEndWithMockHTTP() }
+        try await runAsyncSmokeTest("testSupplyStationDirectHandlerCleansUpFailedHTTPTransfer") { try await testSupplyStationDirectHandlerCleansUpFailedHTTPTransfer() }
+
+        try runSmokeTest("testSteamCMPublishedFileDetailsParser") { try testSteamCMPublishedFileDetailsParser() }
+        try runSmokeTest("testSteamCMWorkshopQueryRequestAndResponse") { try testSteamCMWorkshopQueryRequestAndResponse() }
+        try runSmokeTest("testSteamCMRejectsMalformedInput") { try testSteamCMRejectsMalformedInput() }
+        try runSmokeTest("testSteamCMMultiExpansion") { try testSteamCMMultiExpansion() }
+        try runSmokeTest("testManifestZIPStoredAndDeflated") { try testManifestZIPStoredAndDeflated() }
+        try runSmokeTest("testManifestZIPRejectsCorruptCRC") { try testManifestZIPRejectsCorruptCRC() }
+        try runSmokeTest("testManifestZIPRejectsMultipleEntries") { try testManifestZIPRejectsMultipleEntries() }
+
+        if !skipSmokeTests {
             print("Steam depot parsing, AppInfo/PICS fixtures, chunk decoding, disk-backed cancellable writers, download progress, persistent multi-source history, persistent FIFO task selection and removal, localized Workshop descriptions, CDN/CM protocol, Steam browse relevance/sort, recursive Workshop prerequisites with total-deadline bounds, Supply Station catalog, UGC CDN token refresh, end-to-end file assembly and content-version refresh protection, in-flight cancellation, diagnostic redaction, contextual Steam transport errors and ZIP: 89 smoke tests passed")
         }
 
@@ -269,12 +270,15 @@ enum ManifestParserSmokeTests {
 
 
     private static func runSmokeTest(_ name: String, _ body: () throws -> Void) throws {
+        guard !skipSmokeTests else { return }
         FileHandle.standardError.write(Data(("SMOKE START: " + name + "\n").utf8))
         try body()
         FileHandle.standardError.write(Data(("SMOKE PASS: " + name + "\n").utf8))
     }
 
     private static func runAsyncSmokeTest(_ name: String, _ body: () async throws -> Void) async throws {
+        guard !skipSmokeTests else { return }
+
         FileHandle.standardError.write(Data(("SMOKE START: " + name + "\n").utf8))
         try await body()
         FileHandle.standardError.write(Data(("SMOKE PASS: " + name + "\n").utf8))
