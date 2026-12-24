@@ -1393,3 +1393,41 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 第二项与 Round 25 同属 firstVarint 对 Protobuf singular field 的解析语义问题，本轮明确记录其对登录认证门槛的额外影响；不是另一套独立 parser 根因。
 - 本批为静态审查，没有运行 CI、模拟器或 iPad 实机测试。
 - 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged。应用源码、main、分支名、仓库权限及可见性均未修改。
+
+
+## 2026-12-25 续审批次（二十九）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：acd920dbf775460d0f1c51e034b16ef8888bbc21；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 29 个提交、落后 0 个提交；差异文件只有本审查日志，应用源码未变化。
+- 本批只读检查 QR PollAuth 响应字段、refresh token 到 Steam CM 登录验证的身份来源、SteamID64 的保存 / 使用位置、Keychain vault 的读写/清理临界区，以及 QR 登录界面提交会话的生命周期。仅追加本日志，不修改应用源码。
+
+### 身份映射复核：未发现新的独立缺陷
+
+- Steam 的 CAuthentication_PollAuthSessionStatus_Response 返回 new_client_id、new_challenge_url、refresh_token、access_token、had_remote_interaction、account_name 等字段；其中 account_name 的协议注释定位为 UI layer 使用，响应本身不包含 steamid（schema：https://github.com/SteamTracking/Protobufs/blob/master/steam/steammessages_auth.steamclient.proto）。
+- 当前 QR parser 从同一 PollAuth 响应读取 refresh_token 与 account_name，要求二者均非空后才构造待验证 session；未发现跨轮询缓存旧 accountName、把不同 challenge 的 token 与名称拼接，或将 refresh_token 写入任务记录 / 诊断日志的路径。
+- QR sheet 随后用该 refresh token 构造 authenticated CM LogOn；成功 LogOnResponse 的 ProtoHeader 提供 steamid，项目再把该 SteamID 写入最终 SteamCMAccountSession.steamID64。Steam 的 LogOnResponse schema 没有 account_name 字段；SteamKit 参考实现同样在成功 LogOnResponse 后从 ProtoHeader 取得 SteamID（schema：https://github.com/SteamTracking/Protobufs/blob/master/steam/steammessages_clientserver_login.proto；参考：https://github.com/SteamRE/SteamKit/blob/master/SteamKit2/SteamKit2/Steam/CMClient.cs）。
+- 因此，当前架构使用 token 验证实际账号身份，再由 CM 响应确定 SteamID；accountName 是 QR auth 响应提供的 UI 标签。协议没有在 CM LogOnResponse 中提供第二个 accountName 可供交叉比较，故本批不把“没有再比较 accountName 与 SteamID”推断成身份错配漏洞。
+- SteamCMAccountSession.steamID64 在会话验证时由 CM 返回值生成，后续在设置页展示；authenticatedLogonPacket 刻意不把先前存储的 steamID64 放入初始 LogOn header。实际 CM 请求会话 ID 来自该次成功 LogOnResponse 的 SteamID / client_sessionid。没有发现旧 SteamID 被拼进另一轮 QR token 或覆盖本轮实际会话身份的路径。
+
+### Keychain 与会话生命周期复核
+
+- SteamAccountSessionVault.current()、store()、clear() 均在同一 NSLock 临界区内操作 Keychain 与 cachedSession；store() 先完成持久化写入或删除，再发布内存缓存；clear() 在 Keychain 删除和内存清空均完成后才返回。未发现读操作在 clear() 完成后重新发布旧缓存的竞态。
+- Keychain 使用单独 service/account 项；WhenUnlockedThisDeviceOnly 约束符合仅本机且解锁时访问的预期。remember=false 会删除持久化项目但保留本次进程 cachedSession；remember=true 才写入 Keychain。解码失败时 loadFromKeychain() 返回 nil，不会把损坏数据当成已验证会话。
+- QR PollAuth parser 和现有 Smoke Test 覆盖非 Steam challenge URL、非标准端口、pending 状态、token/accountName 成对解析，以及 authenticated LogOn 初始 header 不使用已保存 SteamID。仍缺少对接真实 Keychain 的并发 / store-clear 生命周期自动化测试，但静态代码路径未显示新的独立缺陷。
+- 已登记的 P2 仍存在：错误状态下“重新获取二维码”按钮通过未持有句柄的 Task { await beginAndPoll() } 创建非结构化任务，sheet dismiss 不会自动取消该重试任务；任务若在关闭页面后成功，仍可能 store token 并调用 onAuthenticated。该问题已在此前审查批次登记，本轮确认未修复，不重复新增。建议后续修复时将重试纳入可取消的 view task，并在 store / callback 前再次检查 cancellation。
+
+### 与既有问题的去重
+
+- Round 28 已登记的 LogOnResponse TryAnotherCM / ServiceUnavailable 节点重试缺陷与 eresult first-wins 认证判定仍然存在；本轮身份映射检查不重复登记。
+- Round 25 / 28 的 Protobuf singular-field first-wins 风险仍覆盖相关 token / accountName / eresult 字段解析语义；本轮不将其另拆为新根因。
+- 本轮没有发现 QR PollAuth token 与 accountName 跨请求混用、SteamID64 被复用为下一次登录身份，或 Keychain store/current/clear 并发造成旧会话复活的新缺陷。
+
+### 本批结论
+
+- 本轮未新增独立 P2 / P3。
+- 确认账号身份链的职责边界：QR PollAuth 提供 refresh token 与 UI accountName；CM 登录验证 refresh token 并返回本次会话 SteamID；SteamID64 仅作为经验证会话身份元数据保存/展示。
+- 已登记的 QR 登录重试任务生命周期 P2 仍未修复；本轮只确认其仍存在，不重复登记。
+- 本批为源代码、协议 schema 与测试覆盖静态复核，没有执行 CI、模拟器或 iPad 实机测试。
+- 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged。应用源码、main、分支名、仓库权限及可见性均未修改。
