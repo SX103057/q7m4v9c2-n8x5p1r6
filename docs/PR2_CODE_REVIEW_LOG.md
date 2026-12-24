@@ -964,3 +964,76 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - Supply Station descriptor、单项详情、catalog AppID 过滤及 CDN token origin 绑定具有明确校验；Steam CM 单项详情也会核对请求 PublishedFileID。本轮没有发现这些既有身份校验被绕过的新调用路径。
 - 新增两项属于异常响应解析健壮性：重复 Steam CM IDs 可能造成不一致或 UI 重复 identity；超范围 / 极端分页数值可能触发运行时整数陷阱。均为静态确认，不代表真实 Steam 或补给站已返回此类数据。
 - 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
+
+
+## 2026-12-25 续审批次（十九）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：`03f63f3571d743de0b8ab1f8caea3f45b8de442d`；base/main：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。写入前 PR 为 Draft / Open / Unmerged，GitHub 返回 mergeable=true。
+- 对照最后一次应用代码测试基线 `0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9`，写入前分支领先 19 个提交、落后 0 个提交；差异仍只有本审查日志，应用源码未变化。
+- 本批只读检查 `SteamProtobufMessage.decode()`、`SteamCMPacketCodec`、Steam CM PICS 多片段接收与 payload parser、`SteamCMWorkshopQueryParser`、Steam AppInfo / PublishedFileDetails 字段映射，以及相关 Smoke Tests。重点复核资源消耗上限、响应身份绑定和之前未覆盖的字段边界。仅追加本日志，不修改应用源码。
+
+### 新增发现
+
+#### P3 — Protobuf 解码器限制了消息字节数，但没有限制字段数量，可能发生内存放大
+
+- `SteamProtobufMessage.decode()` 将单条消息限制为 `maximumMessageBytes = 16 MiB`，并限制字段编号、varint 长度、wire type 和 length-delimited 数据边界；但解析循环没有限制最终 `fields.count`。
+- 一个字段只需很少的编码字节即可占用一个 `SteamProtobufField` 数组元素。若收到大量重复的短 varint / 空字段，16 MiB 输入可以被展开为数百万个 Swift 字段对象；字段数组及其 associated value / Data 元数据会占用远高于输入包本身的内存。
+- 解码器会在返回前完整构建字段数组，调用方随后才按字段编号筛选需要内容。因此，外部 CM 响应即使没有超过 16 MiB 单包上限，也可能先触发显著内存分配，低内存设备上存在内存压力或被系统终止的可能。
+- 当前没有发现真实 Steam CM 响应出现异常字段密度，也没有执行内存压力或设备崩溃复现；这是静态确认的资源上限缺口，定级 P3。
+- 建议增加明确的单消息最大字段数量（并评估嵌套消息累计字段预算），达到上限时抛出 `packetTooLarge` / `malformedProtobuf`。测试构造大量两字节短字段，验证在达到字段数限制时及时拒绝，而不是完整构建超大数组。
+
+#### P3 — Steam CM QueryFiles 不核对响应条目的 consumer_appid 与请求 AppID
+
+- `SteamCMMessageBuilder.publishedFileQueryFilesRequestBody()` 会在请求中同时写入 `creator_appid` 与 `appid`，当前浏览路径两者均使用用户正在浏览的 AppID。
+- `SteamCMPublishedFileDetailsParser` 已将 PublishedFileDetails 的 field 5 解析为 `consumerAppID`；但 `SteamCMWorkshopQueryParser.parse()` 对 QueryFiles 的每条详情没有读取或验证 field 5，而是直接把调用参数 `appID` 写入 `SteamWorkshopBrowseItem.appID`。
+- 因此，若 CM 返回的详情记录携带了与当前查询 AppID 不一致的 `consumer_appid`，解析器仍会把该条目标记为当前游戏的工坊项目，列表后续打开详情或发起下载时会继续使用请求时的 AppID。该路径可能把异常跨游戏条目错误归属到当前游戏。
+- 请求参数已明确限定目标 AppID，且服务端通常应按该筛选条件返回结果；本轮没有观察到真实 Steam 返回跨 AppID 条目。建议将其视为异常响应下的身份校验缺口，定级 P3，而非已发生的跨游戏串线。
+- 建议：当 field 5 存在时，要求其为合法的 UInt32 且等于请求 AppID；若该字段按协议允许缺失，应明确缺失时的兼容策略，但不得接受明确冲突值。添加 mock detail，分别覆盖匹配、缺失和不匹配 AppID。
+
+### 既有协议路径复核
+
+- Protobuf varint 最多读取 10 个字节，并检查第 10 字节是否超出 UInt64；field number、wire type、fixed32 / fixed64 和 length-delimited 边界均有检查。没有确认新的越界读取缺陷。
+- Steam CM packet codec 对 packet、header 和 EMsg.Multi nested packet 数量设置上限；Multi 解压前检查声明长度不超过最大 packet 大小，逐个验证 frame 长度并重新解码嵌套 packet。
+- PICS AppInfo / PackageInfo 请求按 jobIDTarget 和预期 message ID 接收响应；AppInfo 外层流程有绝对 deadline 与取消 handler，PackageInfo 诊断请求另有共享 deadline、取消检查和响应片段/字节上限。本批未确认新的跨请求串线或无界等待缺陷。
+- `SteamPICSPayloadParser` 按 requested AppID / PackageID 过滤嵌套记录；同一响应中冲突的重复 AppInfo / PackageInfo buffer 会拒绝；responsePending 结束状态、missing token 与 unknown ID 仍有显式处理。未发现新的 PICS 身份错配。
+- Steam CM 登录 header 的 clientSessionID、consumer_appid 和 Depot Key response depotID 已有先前登记的 UInt32 截断转换风险；本轮没有重复登记。LoggedOff / EResult 的 Int32 truncating conversion 属于对有符号协议值的现有解码路径，本轮未确认新的独立错误。
+- QR auth challenge URL 继续限制为 Steam 官方域名的 HTTPS 地址；账户 token 仅保存在内存 / Keychain 会话层，没有在本轮发现新的日志或任务账本泄露路径。
+
+### 测试覆盖核对
+
+- `testSteamCMRejectsMalformedInput` 覆盖截断 protobuf 与不支持的 group wire type，但没有覆盖单消息最大字段数量或大量短字段的内存放大。
+- `testSteamCMWorkshopQueryRequestAndResponse` 检查请求 AppID / creatorAppID 参数及正常 QueryFiles 返回，但 fixture 没有给结果 detail 设置 consumer_appid，也没有构造响应 AppID 与请求不一致的条目。
+- 现有 PICS parser tests 覆盖正常 AppInfo / PackageInfo 返回、请求 ID 过滤和冲突 buffer；没有覆盖通用 protobuf field-count 预算，因为当前解码器没有该预算。
+- 本轮为静态代码审查与测试断言核对，没有执行 CI、模拟器或 iPad 实机测试；没有声称发生过线上跨 AppID 响应或内存崩溃。
+
+### 既有问题状态
+
+- P2：下载历史容量策略会阻止新任务；需要产品层面明确文件保留/删除意图。
+- P2：Steam Depot 多文件发布无法保证进程崩溃/断电时整目录原子提交。
+- P2：下载管线缺少覆盖整项任务的统一绝对 deadline。
+- P2：启动恢复在恢复成功前设置 didRestoreTaskState，历史读取错误可能导致误标 interrupted 且同一页面生命周期不再自动重试。
+- P2：Supply Station UGC per-task redirect policy 未显式传入 same-origin 策略。
+- P2：Depot Key CM 目录失败缺少备用回退、上层吞并拒绝错误。
+- P2：公开 SteamPipe 在 HTTPS 失败后回退 HTTP 的内容真实性风险，仍待产品决策。
+- P2：Steam 二维码登录失败后重试使用未受 sheet 生命周期管理的 Task。
+- P3：前置流程卡片可能因终态任务记录被回收而永久显示等待。
+- P3：前置计划对“本地已存在”的判断是静态快照；历史/文件删除后计划状态不刷新。
+- P3：计划达到 10 项后无条件淘汰最早快照；活动流程可能失去分组追踪。
+- P3：历史删除 journal 经历史刷新恢复时，没有同步协调 completed 任务记录和导出 ZIP。
+- P3：依赖图最大 100 个前置与任务账本默认 100 条记录不匹配；最坏情况下前置全部入队后父 Mod 入队失败。
+- P3：不同历史记录可能引用同一个相对路径；删除其中一条可能删除另一条仍引用的文件，当前生产 handler 的独立目录机制未显示正常触发路径。
+- P3：Steam Web API 详情 fallback 未核对返回 PublishedFileID。
+- P3：Manifest Signature section 缺失 / 重复未校验。
+- P3：CM uint32 字段使用 truncating conversion。
+- P3：VBKV CRC32 未验证。
+- P3：Steam CM PublishedFileDetails / QueryFiles 响应未强制 PublishedFileID 唯一。
+- P3：Steam CM / Supply Station 分页数值存在未防护的整数转换或乘法溢出路径。
+- 本轮新增 2 项条件性 P3：通用 Protobuf decoder 缺少字段数量上限，可能在 16 MiB 输入下放大内存消耗；Steam CM QueryFiles 未核对响应 detail 的 consumer_appid 与请求 AppID 是否一致。
+
+### 本批结论
+
+- Steam CM 的 packet / protobuf 字节与帧边界、PICS 请求关联和 AppInfo / PackageInfo 的 requested-ID 过滤已有多层保护；本轮未发现新的请求串线或授权绕过。
+- 新增问题集中在解析器“资源预算”和“结果条目与查询目标身份绑定”两处：均为条件性防御性问题，未观察到真实线上事件。
+- 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
