@@ -201,7 +201,7 @@ enum SteamCDNRedirectPolicy: Sendable {
     case sameOriginHTTPS
 }
 
-private final class SteamCDNRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+final class SteamCDNRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
     private struct Origin: Equatable {
         let scheme: String
         let host: String
@@ -232,7 +232,7 @@ private final class SteamCDNRedirectDelegate: NSObject, URLSessionTaskDelegate, 
         completionHandler(allowsRedirect(from: sourceURL, to: destinationURL) ? request : nil)
     }
 
-    private func allowsRedirect(from sourceURL: URL, to destinationURL: URL) -> Bool {
+    func allowsRedirect(from sourceURL: URL, to destinationURL: URL) -> Bool {
         guard let source = Self.origin(of: sourceURL),
               let destination = Self.origin(of: destinationURL) else {
             return false
