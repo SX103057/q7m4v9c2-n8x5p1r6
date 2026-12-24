@@ -1549,3 +1549,35 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 本轮没有把 ChunkID SHA-1 的额外计算误列为协议必需项；offset、length、Adler32、文件 SHA-1、VZip / VZstd CRC 与写入回滚已有明确的校验边界。
 - 既有 Depot Key fallback / 错误吞并 P2、CDN AuthToken 跨 chunk 未复用 P2、Manifest Signature section 校验 P3 和 HTTP fallback 完整性 P2 仍按先前条目跟踪，不重复计数。
 - 本轮仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged。应用代码、测试、工作流、main、分支名、仓库权限和可见性均未修改。
+
+
+## 2026-12-25 续审批次（三十三）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：`56b492d197e104fdaf63e8384d83baeb7a6e5658`；base/main：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。写入前 PR 为 Draft / Open / Unmerged。
+- 对照最后一次应用代码测试基线 `0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9`，分支领先 33 个提交、落后 0 个提交；差异仍只有审查日志，应用源码未变化。
+- 本批只读复核 `SteamDepotManifestFile.safeRelativePath()`、`SteamDepotFileWriter.writeAllEntries()`、`ensureDirectory()` 的路径碰撞、staging、目录创建归属和失败回滚；并检查对应 Smoke Tests 与 SteamPipe 实际调用时的输出目录隔离。仅追加本日志。
+
+### 路径碰撞与已有文件保护
+
+- `safeRelativePath()` 将反斜杠统一为路径分隔符，并拒绝绝对路径、空组件、`.` / `..`、控制字符和不允许的首组件冒号；规范等价的 Swift String 路径在 Set 比较时也会按字符串相等规则碰撞。
+- 对大小写不同、但在 iOS 常见大小写不敏感文件系统上会映射到同一位置的路径，预检集合本身并不做大小写折叠；不过普通文件先写入随机 staging 目录，单文件写入在移动临时文件前会用 `itemExists()` 检查目标。别名文件在 staging 中发生冲突时会失败并清除 staging，不会进入最终目录。文件/目录别名冲突也会在 staging 建父目录或最终 `ensureDirectory()` 时发现类型冲突；提交前还会再次检查最终文件目标。
+- 已存在的最终文件不会被覆盖：写入前有目标存在检查，提交时再检查一次，`moveItem` 也不是覆盖式写入。回滚只删除本次成功发布的文件，并对本次记录的新目录进行非递归删除；非空目录不会被递归清空。既有符号链接 / 非目录路径组件仍会被拒绝。
+- 现有 `testTransactionalDepotWriter()` 覆盖 staging 失败与取消清理；`testManifestDirectoryEntries()` 覆盖同一拼写下的文件/目录冲突；`testDiskBackedDepotWriter()` 覆盖磁盘组装失败清理。测试没有专门覆盖大小写别名、Unicode 规范化别名或并发目录创建竞态。本批没有运行 CI、模拟器或 iPad 实机测试。
+
+### 新增发现
+
+#### P3 — 并发创建目录时，回滚可能误删另一执行者创建的空目录
+
+- `writeAllEntries()` 先单独执行 `let existed = itemExists(at: destination, ...)`，再调用 `ensureDirectory()`；只要前一次检查返回 false，后续就会把该目录追加到 `createdDirectories`。
+- 但 `ensureDirectory()` 自身明确允许目录创建竞态：若 `createDirectory()` 失败，只要再次检查发现目标已存在，就继续把它当作可用目录。若另一执行者恰好在外层 `existed == false` 与内部 mkdir 之间创建了同名真实目录，`ensureDirectory()` 会成功返回，而外层仍误认为该目录由本次事务创建。
+- 如果之后另一个文件步骤失败或任务取消，catch 回滚会对该目录调用 `removeItem()`。当该目录仍为空时，它会把另一执行者创建的目录删除；若目录已包含文件，非递归删除通常会失败，因此本问题影响的是仍为空的共享目录，不是递归删除其文件内容。
+- 当前 SteamPipe 正常调用会先通过 `DownloadOutputDirectoryCleanup.createUniqueDirectory()` 为每个任务原子预留独立输出目录，降低了两个下载任务共用同一根目录的机会。本问题需要另一个执行者与当前写入器同时操作同一个输出根目录（例如外部文件管理操作或未来共享目录调用）；本批没有观察到真实设备复现，故定为条件性 P3，而不是已发生的数据丢失。
+- 建议：让 `ensureDirectory()` 返回“本次调用确实成功创建”与“目录原已存在 / 由其他执行者创建”的不同结果；只有 mkdir 本身成功创建的目录才加入 `createdDirectories`。增加可控竞态测试：模拟外部执行者在首次 exists 检查后创建目录，再令后续步骤取消/失败，确认回滚保留该空目录。
+
+### 本批结论
+
+- 本轮新增 1 项条件性 P3：目录创建竞态会让回滚错误认领并删除另一执行者创建的空目录。
+- 本轮未发现大小写或 Unicode 路径碰撞会覆盖已有文件的证据；这些冲突会在 staging / 目录创建阶段失败并清理暂存输出。
+- 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
