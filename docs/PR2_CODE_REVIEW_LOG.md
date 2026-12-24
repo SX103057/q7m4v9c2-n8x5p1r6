@@ -145,3 +145,38 @@
 ### 后续审查范围
 
 全量 PR 审查仍未完成。尚需完成所有剩余差异的跨模块复核，尤其是协议响应与错误分类、PICS depot 映射缺失边界、ZIP 导出取消 / crash 情况、直接下载与 Supply Station DIRECT 的边界、公共仓库敏感信息检查。PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不合并。
+
+
+## 2026-12-24 续审批次（二）
+
+### 审查基线与边界
+
+- 审查时 PR 分支文档 HEAD：`d18c2ef8cb5e9c99461c62863403d2dc1c6e4210`；本轮检查的应用代码文件仍属于此前应用代码基线，最近一次对应构建验证为 CI #681 / SHA `0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9`。当前文档提交不触发应用构建。
+- PR #2 仍为 Draft / Open / Unmerged；base/main 为 `f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。本轮未改应用代码或 main。
+- 本批重点核对 Supply Station UGC 重定向代理、Steam CDN 授权 URL、AppInfo 版本映射、ZIP 导出和公共分支敏感信息。
+
+### 新增风险
+
+#### P2 — Supply Station UGC 的任务级重定向策略弱于预期的同源限制
+
+`SupplyStationDownloadSession.swift` 在第 77 行为 URLSession 设置了 `SupplyStationCDNRedirectDelegate`，该代理只允许同源 HTTPS 重定向。但其 `requestBytes()`（约第 249–274 行）调用 `SteamContentDirectoryClient.boundedResponse()` 时没有传入 `redirectPolicy`，因此使用默认的 `.preventHTTPSDowngrade`。
+
+`SteamContentDirectoryClient.swift` 第 329–344 行显示，`boundedResponse()` 会自行创建 `SteamCDNRedirectDelegate`，并将其作为 `session.bytes(for:delegate:)` 的任务级 delegate。默认策略 `.preventHTTPSDowngrade` 只拒绝 HTTPS 降级到 HTTP，并允许 HTTPS 跳转到其他主机。Supply Station 的 descriptor query / 刷新后的 CDN token query 会被写入资源 URL，因此跨主机 HTTPS 重定向若携带该 query，存在把授权参数发往其他主机的风险。
+
+Apple 的 URLSession 文档说明，`bytes(for:delegate:)` 的 `delegate` 参数接收该传输任务的生命周期和认证回调；任务级 delegate 可先于 session delegate 拦截任务回调。当前不能把 session 上配置的更严格代理当作已验证的唯一保护层。现有 Smoke Tests 检查了通用 Steam CDN 重定向策略与 DIRECT 下载策略，但没有覆盖 Supply Station UGC 这一实际 async 请求调用链。
+
+**重要限定：**这是由当前参数传递与策略差异确认的静态安全风险；本轮没有观察到真实跨域跳转，也没有证据表明任何真实 CDN token 已经泄露。不能把潜在风险描述成已发生的泄露。
+
+建议：在 Supply Station `requestBytes()` 调用 `boundedResponse()` 时显式传入 `.sameOriginHTTPS`；增加真实 URLSession 本地重定向集成测试，分别验证同源 HTTPS 可通过、跨主机 HTTPS、HTTP 降级和 userinfo 重定向均被拒绝，并验证 query token 不会离开原始 origin。
+
+### 本批核验结果
+
+- Steam CDN 初始请求可依目录能力使用 HTTP / HTTPS，但含 Manifest Request Code 或 CDN auth query 的候选 URL 被限制为 HTTPS；请求代码/Token 路径使用同源 HTTPS 重定向策略。本批没有发现 Steam CDN 授权参数被代码主动放入 HTTP 请求的路径。
+- Steam 的普通 file_url 下载调用显式使用 `.httpsOnly`；Supply Station DIRECT 显式使用 `.sameOriginHTTPS`。未发现生产调用方使用 DownloadManager 默认的宽松 `.allowAny` 策略。
+- Steam AppInfo / KV 解析器具备 payload、token 数量、嵌套深度和 token 长度限制，并拒绝重复键；版本解析对未确认中间分支范围的候选明确标记为未验证，没有擅自推断完整分支顺序。
+- ZIP 导出使用流式写入、ZIP32 上限、路径校验和 CRC 二次校验；异常抛出时会删除本次 ZIP。进程强制退出时未完成 ZIP 仍可能留在临时目录，此点并入此前“孤儿暂存/导出文件缺少安全恢复清理”的既有风险，不重复计为新缺陷。
+- 对本 PR 变更的 Swift 源码、测试、配置和文档做了高置信度凭证模式扫描。未发现私钥块、常见 GitHub/AWS/Google/API key、Bearer token 或真实 Steam cookie 字面量。命中的 `sessionID` 是变量名；测试中命中的 Cookie 值为明显的合成 fixture（如 session-secret / login-secret）。这只是静态模式扫描，不能代替 GitHub Secret Scanning，也不代表覆盖所有可能的凭证格式。
+
+### 后续审查范围
+
+全量审查仍未结束。还需继续完成剩余差异的协议字段/错误分类、PICS depot 映射与下载执行链交叉核对、工程配置与所有文档的时间边界检查。PR #2 继续保持 Draft / Open / Unmerged；未经用户明确授权不合并。
