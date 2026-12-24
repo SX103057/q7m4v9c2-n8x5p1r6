@@ -1269,3 +1269,38 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 新增 1 项条件性 P3：PICS AccessToken / ProductInfo 嵌套单值字段通过 firstVarint / firstBytes 读取，与 Protobuf singular-field last-wins 规则不一致；异常重复字段可能使 AppID 与 token / buffer 错误关联。
 - 本批为协议 schema、解析器与自动化测试静态复核，没有执行 CI、模拟器或 iPad 实机测试；没有声称 Steam 真实返回过冲突重复字段。
 - 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged。应用源码、main、分支名、仓库权限及可见性均未修改。
+
+
+## 2026-12-25 续审批次（二十六）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：`4f52596d437d112509ba4d6633e0e31e18945ced`；base/main：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。写入前 PR 为 Draft / Open / Unmerged。
+- 对照最后一次应用代码测试基线 `0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9`，分支领先 26 个提交、落后 0 个提交；差异文件只有本审查日志，应用源码未变化。
+- 本批只读复核 PICS ProductInfo / PackageInfo 的 `missing_token`、ProductInfo 的 `response_pending` 布尔字段定义与 parser / receive loop 的解释方式，以及 `testSteamPICSRequestAndResponseParsing` 测试覆盖。仅追加本日志，不修改应用源码。
+
+### 新增发现
+
+#### P3 — PICS 布尔字段只把数值 1 当作 true，异常非零编码会被静默当成 false
+
+- Steam PICS schema 将 ProductInfo 的 AppInfo / PackageInfo `missing_token` 定义为 `optional bool`，将 ProductInfo response 的 `response_pending` 定义为 `optional bool`（协议 schema：https://docs.rs/crate/steamroom/latest/source/proto/steam/steammessages_clientserver_appinfo.proto）。
+- 常见 Protobuf 运行时的 bool 读取语义是读取 varint 后判断是否非零，例如官方 C# `CodedInputStream.ReadBool()` 实现为 `ReadRawVarint64() != 0`；生成的 PICS AppInfo parser 对 field 3 调用 `read_bool()`（参考：https://github.com/protocolbuffers/protobuf/blob/main/csharp/src/Google.Protobuf/CodedInputStream.cs；https://docs.rs/steam-protobuf/latest/src/steam_protobuf/protobufs/steammessages_clientserver_appinfo.rs.html）。
+- 当前手写解析器没有采用这一语义，而是使用严格等于 1 的判断：
+  - `SteamPICSPayloadParser.productInfo()`：`missing_token == 1`；若字段值为 2，则被记录为 false。若同一响应还附带非空 AppInfo buffer，外层会继续把它作为可用 buffer 返回，而不是识别为需要 token / 拒绝异常响应。
+  - `SteamPICSPayloadParser.packageInfo()` 采用同样的 `missing_token == 1` 判断。
+  - `SteamPICSPayloadParser.productInfo()` 将 `response_pending == 1` 作为 pending；收包循环 `receivePICSProductInfoResponses()` 则以 `response_pending != 1` 判定响应完成。值为 2 时，parser 会把 pending 状态解释为 false，收包循环也会提前终止，可能只处理到部分响应片段。
+- 因而，一个带非规范 bool varint（例如 2）的 PICS 响应，会在本实现中与 Protobuf 运行时语义不一致，并出现 fail-open：missing_token 可能被误判为 false，response_pending 可能被误判为已完成。这里讨论的是异常编码下的条件性解析缺陷，不表示 Steam 实际发送过该数据，也不证明真实授权数据已被泄露。
+- 建议：对 bool 字段显式验证 wire type；对值只允许 0 / 1 的严格策略，遇到其他值应拒绝整个响应；若选择兼容标准运行时，则统一使用非零即 true。无论采用哪种策略，都不能把 2 静默解释为 false。为 `missing_token` / `response_pending` 补充值 0、1、2 的 parser fixture，并增加多片段接收测试：pending 非零时不能提前结束；异常值若严格拒绝，必须返回明确 malformed response。
+- 当前 PICS Smoke Test 只覆盖 missing_token 与 response_pending 的 0 / 1 编码，没有覆盖非零但非 1 的值；也没有验证该值不会让 buffer 在 token 缺失情况下被接受或让多片段响应被提前截断。
+
+### 其他边界复核
+
+- AccessToken parser 的明确 denied 集合仍独立于 token 字段；调用方先检查 denied，再使用 token，未发现同一响应包含 denied 与 token 时可绕过明确拒绝的路径。
+- AccessToken 和 ProductInfo 的请求关联仍匹配预期 message ID / jobIDTarget；已有的响应大小、片段数量、heartbeat 和 deadline 限制仍在本轮审查范围内。未发现新的独立请求串线或资源预算问题。
+- 本轮的 bool 语义缺陷与 Round 23 的“token 缺失但未 denied 被误分类”、Round 25 的“singular 字段 last-wins 不一致”属于不同问题；没有重复登记。
+
+### 本批结论
+
+- 新增 1 项条件性 P3：PICS `missing_token` / `response_pending` 等 bool 字段使用 `== 1` 判断，异常非零编码可能被解释为 false，导致令牌需求标志失效或响应片段提前结束。
+- 本批为协议 schema、Protobuf 运行时语义、代码路径与自动化测试静态复核，没有运行 CI、模拟器或 iPad 实机测试；没有声称 Steam 真实发送过非规范 bool 值。
+- 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged。应用源码、main、分支名、仓库权限及可见性均未修改。
