@@ -480,3 +480,45 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - CDN token / request code 的发送范围和重定向限制通过静态检查；未发现认证材料泄露。
 - 公开内容的 HTTP fallback 是真实存在的条件性传输风险，且由现有测试明确覆盖；是否禁用属于产品安全策略选择，不应在本轮擅自改变。
 - 本批只追加审查日志；PR #2 保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
+
+
+## 2026-12-25 续审批次（十）
+
+### 审查基线与范围
+
+- PR #2 HEAD：d1f3c8fa67b58573759a97ff2a95e85cbd18f0c1；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。本批写入前 PR 为 Draft / Open / Unmerged，GitHub 返回 mergeable=true。
+- 相对最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，10 个后续提交只更改审查日志；应用源码没有新提交。
+- 本批只读检查 DownloadTaskStore、DownloadTaskExecutor、DownloadHistoryStore、ContentView 的队列与取消逻辑、SteamDepotFileWriter 的事务写入及对应 Smoke Tests。仅追加本日志，不更改应用源码、main、PR 状态或权限。
+
+### 本轮结论：没有发现新的独立缺陷
+
+- 队列由一个 activeDownloadTask worker 顺序 drain；每次只创建一个 activeTransferTask，并 await transfer.value 后再选下一条任务。未发现多个 queued task 被同一 UI 队列并行执行的路径。
+- UI 取消按钮调用 activeTransferTask.cancel()；当前 executeQueuedTask 检查 Task.isCancelled、CancellationError 与 URLError.cancelled，并将正在执行的任务转为 cancelled。worker 在 await 该任务完成后继续处理剩余队列。未发现取消按钮直接删除活动任务记录或绕过任务状态转换。
+- SteamDepotFileWriter.writeAllEntries 在 stage、创建目录和逐文件发布各阶段检查 cancellation；提交过程抛错时会移除本次已发布文件、清理本次新建目录与 staging 目录。SteamPipe 的 chunk 临时目录也通过 defer 清理。直接文件下载则由 URLSession task cancellation handler 取消 dataTask，错误完成路径移除 staging 文件。
+- 完成任务的恢复证明要求精确 taskID、source、sourceItemID、AppID 与 PublishedFileID 匹配；相同 Mod 的另一个任务、旧历史记录（无 taskID）或其他下载来源不能把 running task 错误提升为 completed。测试覆盖成功任务、重复任务、旧历史与跨来源情况。
+- 下载历史删除有 pending-deletion journal：先持久化删除意图，再删除受跟踪文件、更新历史索引并清除 journal；再次 load 会恢复未完成的删除。目录清理采用 lstat / rmdir，不会递归删除目录中未跟踪的其他文件。
+- 任务和历史 store 的原子写入、容量上限、错误 URL 文本净化，以及任务取消 / FIFO / 重试 / 完成恢复已有 Smoke Test 覆盖。本批未发现新的运行时并发冲突或取消后遗留文件缺陷。
+
+### 既有启动恢复问题复核（不重复编号）
+
+- ContentView.loadApplicationState() 先尝试 loadDownloadHistory()，随后在执行 recoverAfterRelaunch() 之前就设置 didRestoreTaskState = true。
+- 当历史读取失败时，recoveryHistory 被置为空数组，但任务恢复仍继续执行；任何原本处于 running、且完成记录实际存在于无法读取的历史文件中的任务都会被转为 interrupted，而不是保留待验证状态。
+- 即使 recoverAfterRelaunch() 自身抛错，didRestoreTaskState 已经置为 true；同一个 ContentView 后续再次 onAppear 时不会自动重试恢复。需重新创建页面 / 应用进程才可能重新运行启动恢复。
+- 这是之前记录的“启动恢复在成功前标记完成、暂时性读取失败不会自动重试”问题，本批只是确认了具体影响：历史索引暂时不可读时，任务状态可能产生误判；未观察到实际用户数据丢失。本轮不将同一问题重复计为新发现。建议在历史 store 成功读取前不要把 running task 作为无匹配历史来判定中断；恢复成功后再置 didRestoreTaskState，或保留显式待恢复状态并提供重试。
+
+### 既有问题状态
+
+- P2：启动恢复在恢复成功前设置 didRestoreTaskState，历史读取错误可能导致错误中断标记且同一页面生命周期不再自动重试；本批确认具体触发路径，未修复。
+- P2：Supply Station UGC per-task redirect policy 未显式传入 same-origin 策略，仍未修复。
+- P2：Depot Key CM 目录失败缺少备用回退、上层吞并拒绝错误，仍未修复。
+- P2：公开 SteamPipe 在 HTTPS 失败后回退 HTTP 的内容真实性风险，仍待产品决策。
+- P3：Steam Web API 详情 fallback 未核对返回 PublishedFileID，仍未修复。
+- P3：Manifest Signature section 缺失 / 重复未校验，仍未修复。
+- P3：CM uint32 字段 truncating conversion，仍未修复。
+- P3：VBKV CRC32 未验证，仍未修复。
+
+### 本批结论
+
+- 下载队列串行执行、取消传播、任务状态转换、SteamPipe 事务式写入与下载历史删除恢复通过本轮静态复核；没有新增独立问题。
+- 再次确认既有启动恢复问题，不重复编号、不改代码。
+- 本批仅追加审查日志；PR #2 继续保持 Draft / Open / Unmerged，未经用户明确授权不得合并。应用源码、main、分支名、仓库权限及可见性均未修改。
