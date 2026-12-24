@@ -1698,3 +1698,41 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 第三十二批记录的“HTTP 2xx 但 payload 校验失败不会切换备用 CDN”仍然成立；本轮只补充新的、具体的 compressedLength 校验缺口，不重复登记候选节点回退本身。
 - 第三十五批记录的 `uniqueChunks.count` 重复重建 P2、Manifest field number 上限 P3 和 Protobuf 字段数量预算缺口均继续存在，不重复计数。
 - 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
+
+
+## 2026-12-25 续审批次（三十七）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：`b6bb1506c51cccfe1d4d5868a7789680a52de579`；base/main：`f01900b5d8be74e34fc3ac2f611a430ef0d77e97`。写入前 PR 为 Draft / Open / Unmerged，GitHub 返回 mergeable=true。
+- 对照最后一次应用代码测试基线 `0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9`，写入前分支领先 37 个提交、落后 0 个提交；差异仍只有审查日志，应用源码未变化。
+- 本批集中复核 Manifest Payload 的 repeated file / chunk 条目数量、64 MiB section 限制与解析对象分配顺序，并对照官方 `content_manifest.proto` 及 SteamKit 元数据读取方式。仅追加本日志，不修改应用代码或测试。
+
+### 数量预算与对象内存
+
+- `SteamDepotManifestParser.parsePayload()` 对每个 field 1（FileMapping）直接执行 `files.append(try parseFile(...))`；`parseFile()` 对每个 field 6（ChunkData）直接执行 `chunks.append(try parseChunk(...))`。两个循环都没有最大 file count、单文件 chunk count 或总 chunk-reference count。
+- 每个文件项会构造并保留 path String、contentSHA1 Data、可选 linkTarget、chunk Array 及其元素；每个 Chunk 又会保留 SHA identifier Data 和多个整数属性。序列化 payload 最大 64 MiB，但解析成 Swift 对象后的内存开销并不等于输入字节数：Array / Data / String / Set 的元素与分配元数据会增加内存占用。
+- 实际下载链在 Manifest ZIP 解包输出限制 64 MiB 后，调用 parser 完整构造所有文件及 chunks；随后才调用 `validateOutputBudget()` 检查总输出大小、随后才计算所有 unique chunks 的解压字节预算。因此这两道磁盘 / 解压预算无法保护更早发生的 Manifest 解析分配。
+- 本批没有实际测量极端条目数下的内存峰值，也没有设备 OOM 复现。该“字段/条目数量无预算，解析对象可放大内存”与第十九批通用 Protobuf 字段数量问题及第三十五批 Manifest reader 范围补充是同一资源预算问题；本批只补充 file / per-file chunk / total chunk-reference 三个层级和预算检查的时间顺序，不重复新增缺陷。
+- 从最小合法字段结构看，64 MiB 负载在编码层可以包含大量重复 FileMapping 或 ChunkData；具体可容纳数量取决于文件名及各 varint 的编码长度。由于对象内存布局随 Swift / 构建环境变化，本批不伪造一个确定的“输入字节到 RAM 倍率”或 OOM 阈值。
+
+### Manifest Metadata 字段核对
+
+- 官方 `steam/content_manifest.proto` 定义的 `ContentManifestMetadata` 字段包括：`depot_id=1`、`gid_manifest=2`、`creation_time=3`、`filenames_encrypted=4`、`cb_disk_original=5`、`cb_disk_compressed=6`、`unique_chunks=7`、`crc_encrypted=8`、`crc_clear=9`。字段 5、6、7、9 均为 optional；该 schema 没有单独的 file count 或 total chunk-reference count 字段。参考：https://github.com/SteamTracking/Protobufs/blob/master/steam/content_manifest.proto 。
+- 当前 `parseMetadata()` 使用字段 1、2、3、4、8；字段 5、6、7、9 按未知字段跳过。SteamKit 的 `ParseProtobufManifestMetadata()` 将 `cb_disk_original` 和 `cb_disk_compressed` 读入元数据属性，但未用它们与重新遍历 Payload 得出的总量做强制一致性校验；其 Protobuf metadata 解析也未将 `unique_chunks` 作为必需字段校验。参考：https://github.com/SteamRE/SteamKit/blob/master/SteamKit2/SteamKit2/Types/DepotManifest.cs 。
+- 因上述字段在 schema 中是 optional，且参考实现也没有将其作为强制一致性门槛，本批不把“当前 parser 未消费字段 5、6、7、9”单独定为协议缺陷，也不建议把服务端声明的 optional count / size 直接当作可信安全预算。若未来读取它们用于提前拒绝，仍需对字段存在性、范围及与实际解析结果的关系作明确策略；真正可靠的硬上限仍应由客户端本地的 file / chunk 数量及字节预算提供。
+- 当前 metadata parser 对 depotID、manifestID 及已消费的 uint32 字段有范围检查；本轮未发现新的数值截断问题。
+
+### 测试覆盖核对
+
+- `testValidManifestAndUnknownFields()` 构造两个文件条目、两个 chunk 引用（其中同一 chunk ID 去重为一个），并验证未知 field 99 跳过；没有高 file count、高 chunk-reference count 或字段数量达到预算边界的测试。
+- 现有 aggregate output / decoded chunk byte tests 验证字节总预算，但这些断言发生在 Manifest 已解析、文件与 Chunk 对象已构建之后；不能替代解析阶段的数量预算。
+- 没有发现 metadata optional 字段被当前代码错误地当作必需字段；也没有证据证明 Steam 协议要求 parser 必须拒绝 metadata 汇总值与 Payload 遍历结果不一致。
+
+### 本批结论
+
+- 本轮没有新增独立 P1 / P2 / P3 缺陷。
+- 第十九批与第三十五批已记录的 Protobuf 字段数量 / Manifest 条目数量预算缺口继续成立；本轮明确其覆盖 repeated files、每文件 chunks、总 chunk references，以及磁盘 / decoded-byte 预算发生在 parser 完成之后这一时序。
+- Manifest Metadata 的 `cb_disk_original`、`cb_disk_compressed`、`unique_chunks`、`crc_clear` 为 optional；本轮没有将忽略这些字段误判为协议必需校验缺陷。
+- 本批只做源码、测试和上游 schema 静态对照，没有运行 CI、模拟器或 iPad 实机测试。
+- 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
