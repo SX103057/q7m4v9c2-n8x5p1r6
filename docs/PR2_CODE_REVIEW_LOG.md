@@ -2118,3 +2118,40 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 已静态检查 SteamContentDirectoryClient 的 session 默认值、boundedResponse() 流式读取、Manifest / Chunk URLRequest 的 timeoutInterval、Smoke Test 的 bounded response probe 与既有取消用例，并对照 Apple Foundation 文档的 request-idle timeout 与 resource-total timeout 定义。
 - 本批没有运行 CI、模拟器或 iPad 实机测试；没有注入按固定间隔持续发送的 mock slow-trickle 响应，也没有实测 URLSession 在 iOS 18 上的具体 timeout 行为。结论依据项目代码与 Apple 文档语义，未声称已完成真机复现。
 - 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
+
+
+## 2026-12-25 续审批次（五十一）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：342224ef9873ed642b1db56a3561129e5f83be4a；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged，分支 HEAD 与 PR HEAD 一致。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 51 个提交、落后 0 个提交；当前差异仅为审查日志。
+- 本轮从 ContentView 队列执行入口向下追踪 DownloadTaskExecutor、Steam 下载 handler、PICS AppInfo、Steam CM 授权、CDN directory、Manifest / Chunk 请求和文件写入的时间预算与取消传递。目的是把既有“整个下载任务没有统一绝对 deadline”的 P2 定位到具体阶段，不重复新增同根因问题。
+
+### 对既有 P2 的调用链定位（不重复登记）
+
+#### P2 — 下载管线没有覆盖整个任务的统一绝对截止时间：任务入口到网络及文件写入阶段均未共享一个 deadline
+
+- 队列入口位于 ContentView.startQueueWorker() / drainDownloadQueue()。队列 worker 创建一个单独的 activeTransferTask 执行当前记录，再等待 transfer.value；流程中没有创建单调时钟绝对 deadline，也没有按已耗时间终止当前任务。UI 的“取消当前下载”按钮调用 activeTransferTask.cancel()；执行器捕获 CancellationError / cancelled URL error 后将记录标为 cancelled，队列 worker 随后继续处理下一项。这是用户主动取消机制，不是系统自动截止时间。
+- SteamAnonymousDownloadTaskHandler.execute() 顺序调用 SteamWorkshopClient.fetchDetails()；SteamPipe 任务随后调用 SteamCMAnonymousClient.requestWorkshopDepotID()，再调用 SteamContentDirectoryClient.downloadAndSaveDepot()。这些阶段之间没有 deadline 参数或共享剩余预算对象，前一阶段消耗的时间不会从后一阶段可用时间中扣除。
+- PICS AppInfo 是一个局部例外：requestWorkshopDepotMetadata() 自行建立约 40 秒的 overall deadline，并为目录请求和每个 CM endpoint 使用剩余预算 / attempt deadline；它通过 timeout task 关闭 WebSocket。requestWorkshopDepotID() 因而有独立的 40 秒上限。但这个预算不会返回或传递给随后执行的 Manifest Request Code、CDN directory、Manifest、Depot Key、Chunk 和文件写入阶段，不能充当整项下载 deadline。
+- Manifest Request Code 与 CDN AuthToken 都调用标准 performServiceMethod()。该方法先加载 CM directory，再依次尝试候选 endpoint；目录请求使用单独的请求超时，每个 WebSocket attempt 也有自己的 request/resource timeout 和 receive-message idle timeout。receiveServiceResponse() 的消息循环最多处理 32 轮，匿名 / 已登录 LogOn 接收循环也有各自轮数上限，但每次 receive 的 idle timeout 会独立计时；候选节点依次失败时，下一节点重新获得自己的时限。以上均是每个阶段 / 连接 / 接收操作的局部边界，不是覆盖“目录 + 所有 CM 候选 + Manifest / Token / Chunk”的单一绝对预算。
+- Depot Key 请求单独调用 loadCMServers()，随后循环 CM candidates 并逐个执行 WebSocket 请求；未传入调用方 deadline，也没有为完整候选循环包上一层 withServiceAttemptTimeout。该路径的目录 fallback 与错误保留仍属于早先已登记的 Depot Key P2，不在本轮重复计数。
+- CDN directory 使用 URLRequest.timeoutInterval = 20 秒并通过 boundedResponse() 限制响应体字节；Manifest URL 请求为 25 秒，Chunk URL 请求为 30 秒。boundedResponse() 检查响应字节上限并在逐字节循环中检查 Task cancellation，但没有接收 deadline 参数、没有建立绝对 watchdog，也没有为 SteamContentDirectoryClient 的默认 URLSession.shared 配置较短的 timeoutIntervalForResource。Apple 将 timeoutIntervalForRequest 定义为等待新数据的超时，收到新数据会重置计时；timeoutIntervalForResource 才是整个资源传输时限，文档默认值为 7 天。参考：https://developer.apple.com/documentation/foundation/urlsessionconfiguration/timeoutintervalforrequest ；https://developer.apple.com/documentation/foundation/urlsessionconfiguration/timeoutintervalforresource ；https://developer.apple.com/documentation/foundation/urlrequest/timeoutinterval 。
+- 单次 Depot 下载取得的 CDN server list 会被复用于 Manifest 与所有 Chunk；persistDepotPayload() 按 manifest.uniqueChunks 顺序逐个 fetchChunk，没有整项剩余预算。大量 Chunk 时，各 Chunk 的每次 CDN host / endpoint 请求局部超时可以逐次累加；一个持续发送新数据的响应也可能越过 request idle timeout，而完整任务没有总时限负责取消它。
+- 文件处理并非完全不响应取消：persistDepotPayload() 在阶段转换、Chunk 循环和网络取回前后调用 Task.checkCancellation()；SteamDepotFileWriter.writeAllEntries() / 文件 assembler 通过 cancellationCheck 在文件、Chunk、发布阶段协作式检查，普通错误或取消会进入回滚 / 清理。问题在于 cancellationCheck 只判断任务是否已被外部取消，不判断单调时钟是否已经超过一个总 deadline；文件解码、哈希、读写也没有共享剩余时间预算。
+- 普通直链下载同样没有由 DownloadTaskExecutor 传入的绝对 deadline：DownloadManager 使用 URLSession.shared 的 dataTask 将数据写入 staging 文件，并使用 withTaskCancellationHandler 在 Task 被取消时调用 task.cancel()。这是有效的主动取消路径，但没有设置该下载任务的总传输期限或将它与队列任务的总预算关联。
+- 建议：在任务开始执行时创建基于 ProcessInfo.systemUptime 的单调绝对 deadline，并将其显式传入详情查询、AppInfo、CM service method、CDN directory、Manifest / AuthToken / Depot Key、每个 Chunk、解码和文件写入。每个阶段开始前计算 remaining budget；单次请求的 idle timeout、resource timeout 和 CM candidate timeout 都不得超过剩余时间。deadline watchdog 到期时应取消当前网络 task / WebSocket，并让文件写入的 cancellationCheck 同时检查 deadline；确保 stage error 不被转换为普通网络 fallback 后继续执行。URLSession timeoutIntervalForResource 可作为单次资源请求的额外上限，但不能代替跨所有阶段的任务级 deadline。
+- 回归测试应覆盖：前一阶段已经消耗大部分预算时，后一阶段只能使用剩余预算；CM candidate 轮换不能重置总预算；CDN slow-trickle 即使持续刷新 idle timer 也会在总 deadline 到期时被取消；多个 Chunk 的累计耗时到达 deadline 后不再启动下一 Chunk；写入阶段到期会清理 staging / 已发布文件；用户主动取消仍保持现有取消语义且队列继续处理后续任务。
+
+### 取消传递复核与边界
+
+- 已确认的主动取消链：ContentView 持有 activeTransferTask；Steam CM performServiceMethod() 使用 withTaskCancellationHandler 取消 WebSocket 并 invalidateAndCancel session；DownloadManager 的直链 dataTask 使用 onCancel 调用 task.cancel()；Steam CDN / depot 路径在候选、请求、Chunk 和文件写入边界检查 Task cancellation。
+- PICS AppInfo 的局部 deadline watchdog 会取消对应 WebSocket；CM metadata 的部分快速查询使用 withServiceAttemptTimeout() 包装单次 attempt。它们是局部实现，未扩展到标准 Manifest Request Code / CDN AuthToken / Depot Key / 整体 SteamPipe 下载。
+- 本轮没有发现主动取消链上的独立新缺陷；未将缺少 deadline 再拆成多个重复 P2。Round 50 的 slow-trickle HTTP response 发现是本轮已映射的同一问题，本批仅说明它如何嵌入完整任务时限缺口。
+
+### 测试与执行边界
+
+- 已静态检查 ContentView 队列 worker / activeTransferTask、SteamAnonymousDownloadTaskHandler.execute()、DownloadTaskExecutor、SteamWorkshopClient.fetchDetails()、SteamCMAnonymousClient 的 PICS deadline / 标准 CM service method / Depot Key / AuthToken 路径、SteamContentDirectoryClient 的 directory / boundedResponse / Manifest / Chunk / downloadAndSaveDepot，以及 SteamDepotManifest 的 Chunk 循环和文件写入取消检查。
+- 本批没有运行 CI、模拟器或 iPad 实机测试；没有注入跨阶段 deadline 耗尽、CM 节点轮换、CDN slow-trickle、多个 Chunk 累计预算或文件发布阶段超时故障。结论仅限源码调用链静态追踪。
+- 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
