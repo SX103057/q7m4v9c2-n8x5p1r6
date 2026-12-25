@@ -1808,3 +1808,39 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 结合实际调用路径、safeRelativePath()、写入器的二次路径检查及 SteamKit 对照，本轮没有发现新增且可确认的 P1 / P2 / P3 功能或安全缺陷。sha_filename 不校验不作为缺陷；尾部零字节处理差异和未使用的嵌套重复 helper 保留为非阻断清理观察。
 - 本批只进行了 Swift 源码、现有测试和上游 schema / SteamKit 参考实现的静态核对，没有运行 CI、模拟器或 iPad 实机测试，也没有取得新的 Steam CDN Manifest 实样。
 - 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
+
+
+## 2026-12-25 续审批次（四十）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：fb295ece2e535afa67073779eb6a96a4a4ece5fe；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged，分支 HEAD 与 PR HEAD 一致。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 40 个提交、落后 0 个提交；差异仅为审查日志，应用源码、测试和工作流未发生变化。
+- 本批只读检查 Steam Manifest 文件类型标志位、普通文件 / 目录 / 符号链接分类、目录层级写入与历史删除，并核对对应测试和既有审查记录。仅追加本日志。
+
+### 新增发现
+
+#### P3 — EDepotFileFlag.Executable 未被保留，下载文件及导出 ZIP 会丢失执行权限
+
+- Steam 的 EDepotFileFlag 定义包含 Executable = 32、Directory = 64、Symlink = 512 等独立 bit。参考：https://docs.rs/steam-enums/latest/steam_enums/edepotfileflag/enum.EDepotFileFlag.html 。ValvePython 的 DepotFile 也将 is_executable 定义为检查 Executable bit。参考：https://github.com/ValvePython/steam/blob/master/steam/core/manifest.py 。
+- 当前 SteamDepotManifestFile 只根据 flags 的 64 与 512 判定 Directory / Symlink；isRegularFile 对其余条目一律返回 true。Manifest parser 会保存完整 flags，但 SteamDepotFileAssembler.write() 通过 FileManager.createFile(atPath:contents:) 创建 staging 文件，没有读取 Executable bit，也没有对输出文件设置 POSIX permissions。
+- 后续 DownloadArchiveExporter 同样没有保留执行属性：ZIP central directory 的 version-made-by 固定写为 20（DOS host），external attributes 字段固定写为 0；源文件结构也没有携带 manifest flags / 文件权限。因此，即使下载文件本身在文件系统上有执行位，导出 ZIP 也不会编码对应 Unix mode；当前代码路径中下载阶段本身同样没有设置。
+- 这不是所有 Workshop 条目都会触发的问题，只影响 Manifest 将某普通文件标记为 Executable 的场景；尤其当用户将导出的 ZIP 解压到 Linux / macOS 并需要执行其中的工具 / 脚本时，会出现字节完整但无法按预期执行的兼容性问题。SteamRE/DepotDownloader 曾有相同类型的缺陷报告：SteamCMD 保留可执行位，而下载器输出的 shell 文件没有执行权限。该 issue 描述的是另一项目的复现，不代表本项目已实测；参考：https://github.com/SteamRE/DepotDownloader/issues/448 。
+- 定级条件性 P3：本应用运行于 iOS，通常不会在设备内执行这些下载文件；但它支持将内容导出为 ZIP，且目标是保留通用 Steam Workshop 内容。若内容包含应保留的 Executable 文件，当前下载 / 导出链路丢失该元数据。
+- 建议：在模型中显式提供 isExecutable；落盘时按平台设置适当的 POSIX execute bit（不要无条件扩大其他读写权限）；ZIP exporter 为可执行文件写入正确的 Unix host / external attributes。新增 fixture：flags=32 的文件写入后核对 execute bit；导出 ZIP 后检查 central-directory mode 并用标准解压器确认执行属性可恢复。不要执行 InstallScript 文件；该标志对应 Steam 安装流程语义，不属于普通下载器应自动运行的操作。
+
+#### P3 — Manifest 声明的孤立空目录不会随下载历史删除，可能留下整个任务目录
+
+- SteamDepotFileWriter.writeAllEntries() 会把所有显式 Directory 条目放入 directoryPaths，并从普通文件及显式目录路径计算 requiredDirectories；即使某个显式目录不包含任何普通文件，也会在提交阶段被创建。
+- 但 writeAllEntries() 的返回值 published 只记录成功发布的普通文件 URL，不包含显式目录 URL。SteamContentDirectoryClient.downloadAndSaveDepot() 仅将该数组作为 savedURLs 返回；DownloadHistoryStore.add() 又只根据这些 fileURLs 建立 relativePaths，没有记录 Manifest 的显式目录清单。
+- 删除历史时，finishPendingDeletion() 逐个删除已跟踪的 relativePaths，再调用 removeEmptyDownloadDirectories(for: relativePaths:)。该函数只把每个已跟踪文件的父目录加入待清理集合，不会扫描或识别同一任务目录内与任何文件路径无关的 Manifest 空目录。
+- 因此，若 Manifest 同时包含普通文件和一个独立空目录（例如 task/Assets/Empty，但没有任何文件位于 Assets/Empty），下载时该目录会被创建；删除历史时它不在任何文件路径的父目录链上，不会被 rmdir。任务根目录因仍包含该空目录而无法删除，导致已删除任务留下空目录 / 孤立任务文件夹。清理逻辑以 rmdir 拒绝非空目录是正确的数据保护策略；问题在于历史记录未保存本次创建的目录信息，而非应改为递归删除。
+- 现有 testManifestDirectoryEntries() 仅覆盖包含普通文件的目录（BaseLib/manifest.json）；已有历史删除测试覆盖 tracked file 的父目录清理，但未覆盖一个与所有普通文件无关的显式空目录。先前目录清理审查也没有确认这一 Manifest 条目 → 历史删除的完整生命周期问题。
+- 建议：让 Depot writer 返回本次成功创建的目录清单，并将其安全地关联到对应历史记录 / 删除 journal；删除时只对该任务本次拥有且仍为真实目录的路径按最深优先执行非递归 rmdir，遇到非空目录仍保留。增加回归测试：一个普通文件 + 一个独立空目录，删除历史后确认任务目录及空目录清理；另放置一个非跟踪文件，确认它与所在目录不被误删。
+
+### 未发现问题 / 既有项目边界
+
+- Directory bit（64）与 Symlink bit（512）的分类顺序安全：symlink flag 或非空 linktarget 会先使 isSymbolicLink 为 true，writeAllEntries() 随后直接拒绝，不会把符号链接按普通文件写出；目录与普通文件的精确路径冲突、重复普通文件路径、隐式父目录冲突已由现有预检处理。本轮未发现新的路径穿越或目录覆写问题。
+- ReadOnly、Hidden、UserConfig、VersionedUserConfig、CustomExecutable、InstallScript 等标志也不会改变当前下载文件的字节组装。对通用下载器而言，不自动应用 Steam 客户端的安装 / 用户配置行为可以是合理边界；尤其不应执行 Manifest 中的 InstallScript。本轮仅将可执行权限丢失登记为条件性兼容问题，没有把不执行 InstallScript 误报为缺陷。
+- 本批只进行了 Swift 源码、现有测试与上游 flag / 类似项目行为的静态核对，没有运行 CI、模拟器或 iPad 实机测试，也没有构造真实 Steam Manifest 进行设备复现。
+- 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
