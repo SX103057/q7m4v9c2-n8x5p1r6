@@ -2250,3 +2250,31 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 现有测试覆盖任务状态恢复、历史 ID / 来源匹配、成功 DIRECT / UGC 传输与 history entry 创建；未发现模拟“发布后进程死亡、history 保存前”并在新进程恢复的跨组件故障注入测试。
 - 本批为当前分支源码、审查日志和测试断言的静态检查；没有运行 CI、模拟器或 iPad 实机测试，也没有执行进程终止 / 文件系统故障注入。结论不表示真实设备已复现该崩溃窗口。
 - 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
+
+
+## 2026-12-25 续审批次（五十五）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：9f39d71889ad2fc10926e294d758f41fb184527e；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged，分支 HEAD 与 PR HEAD 一致。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 55 个提交、落后 0 个提交；当前差异仅为审查日志。
+- 本轮围绕失败 / 取消 / interrupted 任务重试、任务 UUID 与 attempt 的关系、每次输出目录预留、历史删除 journal 和 relativePaths 所有权核对。重点确认是否有已知 P3 之外的新路径重叠、旧目录误删或重试任务重复认领历史。仅追加本日志。
+
+### 本轮结论：没有发现新的独立缺陷
+
+- DownloadTaskStore.transition(id:to:.queued) 在失败 / 取消 / interrupted → queued 时沿用原 task UUID 和原任务身份字段，attempt 加一并重新分配 queueOrder；任务进入队列后再转为 running。完成任务不能直接转回 running。ContentView.retryDownloadTask() 只调用该状态转换，不另外创建一个不同身份的任务记录。
+- SteamAnonymousDownloadTaskHandler 在 Direct Download 与 SteamPipe 开始文件输出前，均调用 DownloadOutputDirectoryCleanup.createUniqueDirectory() 为本次执行原子预留 Documents/Downloads 下的新目录。SupplyStationDownloadTaskHandler 的 DIRECT / UGC 也调用相应原子目录预留 helper。若前一次尝试的目录仍存在（无论含有文件还是非空子目录），mkdir 返回 EEXIST，分配器会使用 UUID 后缀另建目录，不会复用、覆盖或清空旧目录。
+- 因此，同一个 task UUID 的不同 attempt 可以对应不同的输出目录；成功历史 entry 记录的是本次成功返回的 fileURLs 对应的相对路径，而不是仅依赖 task UUID 推算目录。重试之前遗留的 .part / 已发布但未入历史的文件不会因新 attempt 自动复用；这些孤儿输出仍属于 Round 53 / Round 54 已记录的异常终止清理与发布恢复问题，本轮不重复登记。
+- DownloadHistoryStore.record() 在单个 entry 内拒绝重复 relativePaths，并通过 relativeFileInfo() 检查 Documents 边界、每级路径均为真实目录 / 普通文件、拒绝 symlink，再存储相对路径；但 loadEntries() 的 isValidEntry() 只逐条校验单条记录，未在整个历史集合上建立相对路径全局互斥约束，record() 也未拒绝与已有 entries.relativePaths 重叠的路径。
+- DownloadHistoryStore.remove() 先将 entryID 与该 entry 的 relativePaths 写入 pending-deletion journal，然后 finishPendingDeletion() 按这些路径删除文件，清理仅剩空目录，更新 history index，最后清除 journal。finishPendingDeletion() 不查询其他 entry 是否仍引用相同 relativePath。因此，若历史账本中存在跨记录路径重叠，删除任意一条记录仍可能删除另一条记录所引用的文件。
+- 上述跨记录路径所有权缺口已作为条件性 P3 在此前审查批次登记。本轮再次核对测试与生产 handler：testDownloadHistoryStore() 覆盖删除一条记录时保留另一条独立路径文件、保留同目录未跟踪文件；四种正常生产下载路径均通过独立目录预留，未找到正常 UI / handler 会让两个不同任务自然获得同一个输出相对路径的调用路径。故本轮不重复登记、不扩大为已发生的数据丢失。
+- 用户删除历史时，ContentView.deleteDownloadHistory() 先调用 HistoryStore.remove()；成功后移除对应 entry 的 ZIP archive，并调用 reconcileCompletedTasksWithHistory() 移除不再有历史依据且没有 history-warning 的 completed task ledger record。失败 / cancelled / interrupted task 的删除路径只删 task ledger record，不会主动递归删除 Downloads 文件；完成任务的历史删除路径与终态任务记录删除路径保持分离。
+- retry 保留相同 task UUID 但 attempt 递增；启动恢复用 task UUID + source + sourceItemID + AppID + PublishedFileID 匹配历史。正常执行中，只有 handler 完成文件发布及 history record 后才返回成功，调用方随后才写 task completed。未发现正常可达路径让已存在上一轮成功历史的任务又变为 failed / cancelled / interrupted 并重新重试，从而让同一 task UUID 的旧历史错误认领一个新的 attempt。若将来新增“已完成任务可重试”或中途保留成功历史的重试语义，应为每次 attempt 增加明确 attempt ID，并把它纳入 history recovery identity；当前实现不需要另立问题。
+- 本轮确认的已知边界：Round 53 的 Direct Download .part 崩溃残留，Round 54 的输出发布与历史提交窗口，及此前跨记录 relativePath 重叠 P3 均尚未修复；本轮只复核其相互关系，未将同一根因拆分成新编号。
+
+### 测试与执行边界
+
+- 已静态核对 DownloadTaskStore.enqueue()/transition()/remove()/removeCompleted()、ContentView.retryDownloadTask()/deleteDownloadHistory()、DownloadHistoryStore.record()/loadEntries()/relativeFileInfo()/remove()/finishPendingDeletion()、Steam / Supply Station handler 的输出目录预留，以及 testDownloadTaskStore() / testDownloadHistoryStore() 的重试与删除断言。
+- 现有测试没有直接构造两条不同历史记录引用同一相对路径的冲突 fixture；这一缺口属于此前已登记的跨记录路径所有权 P3 的测试范围，不是新缺陷。
+- 本批没有运行 CI、模拟器或 iPad 实机测试，也没有注入并发历史写入、同路径冲突或重试中进程终止故障。结论仅限静态调用链和测试断言检查。
+- 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
