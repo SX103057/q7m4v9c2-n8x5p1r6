@@ -2090,3 +2090,31 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 已静态检查 SteamContentDirectoryClient.swift 的 Manifest / Chunk 普通 HTTP 与 AuthToken URL 分支、lastHTTPStatus 的所有赋值点和最终返回顺序、DownloadTaskStore 的错误消息持久化入口，以及现有 Smoke Test 覆盖；并对照 RFC 9110 对 4xx / 404 / 410 的定义。
 - 本批没有运行 CI、模拟器或 iPad 实机测试；没有注入多 CDN 节点混合 HTTP 状态的 mock 测试，也没有真实 Steam CDN 故障样本。结论仅限源码与标准语义静态核对。
 - 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
+
+
+## 2026-12-25 续审批次（五十）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：be65153206ecab5989870f105784a9a5b3240549；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged，分支 HEAD 与 PR HEAD 一致。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 50 个提交、落后 0 个提交；当前差异仅为审查日志。
+- 本轮检查 Steam CDN HTTP response streaming 的字节上限、URLRequest 超时语义、URLSession 资源超时配置与慢速持续发送场景。重点确认现有 25 / 30 秒 timeout 是否构成单次响应的绝对完成期限。仅追加本日志。
+
+### 对既有 P2 的具体证据补充（不重复登记）
+
+#### P2 — 下载管线没有覆盖整个任务的统一绝对截止时间：HTTP streaming 还缺少单次响应的绝对完成上限
+
+- SteamContentDirectoryClient.init() 默认注入 URLSession.shared；boundedResponse() 使用 session.bytes(for:delegate:) 逐字节读取响应，在每次收到字节后检查任务取消，并在实际累计字节超过 maximumBytes 时取消底层 URLSessionTask。若 Content-Length 已声明超过上限，也会在开始读取前拒绝响应。字节数上限本身得到执行，本轮未发现它可被未知长度/chunked 响应绕过。
+- Manifest request 设置 URLRequest.timeoutInterval = 25 秒，Chunk request 设置 30 秒；但这不是整个响应从开始到结束的硬性时限。Apple 对 URLSessionConfiguration.timeoutIntervalForRequest 的官方定义是等待更多数据的空闲超时，而且每次收到新数据都会重置计时器。URLRequest.timeoutInterval 的说明也将超时与请求在连接尝试期间保持 idle 联系起来。官方文档：https://developer.apple.com/documentation/foundation/urlsessionconfiguration/timeoutintervalforrequest ；https://developer.apple.com/documentation/foundation/urlsessionconfiguration/timeoutintervalforresource ；https://developer.apple.com/documentation/foundation/urlrequest/timeoutinterval 。
+- Apple 对 URLSessionConfiguration.timeoutIntervalForResource 的定义才是整个资源传输允许耗费的最长时间，其默认值文档为 7 天。当前 SteamContentDirectoryClient 没有创建具有显式较短 resource timeout 的专用 session，也没有在 boundedResponse() 内用绝对截止时间包住整个 bytes sequence。因此，只要 CDN 持续在每次 idle timeout 到期前发送少量新数据，单次响应就可能长时间保持活跃；64 MiB / 2 MiB 字节上限限制总数据量，但不限制传输这些字节所允许的总时长。
+- boundedResponse() 的 Task.checkCancellation() 能响应上层主动取消，但自身没有建立独立的总时长截止时间。上层当前亦没有覆盖完整下载管线的统一绝对 deadline；该整体问题已在本日志前部列为 P2。本轮进一步明确：缺少绝对 deadline 不仅会使多个普通请求/Chunk 的时间累加，单个持续 trickle 的 HTTP response 也可长期占用当前任务。
+- Tests/ManifestParserSmokeTests.swift 中的 runBoundedResponseProbe() 检查已知 Content-Length 和 chunked 响应超过字节上限时会停止；已有延迟响应测试验证主动取消会停止请求。但没有 mock 服务器按短于 idle timeout 的间隔持续发送少量数据、让总传输时间超过预期并断言一个绝对响应期限会触发的测试。现有“慢速取消”测试验证的是用户取消路径，不等同于自动绝对 deadline。
+- 建议：沿用前面已登记的 P2，从任务入口向下传递绝对截止时间；boundedResponse() 应按剩余预算约束从请求开始到 stream EOF 的整个时间，并在到期时取消底层 URLSessionTask。URLSession resource timeout 可作为补充防线，但不能代替跨多个 CDN 节点、Manifest 和所有 Chunk 的任务级 deadline。补充 trickle fixture：每次间隔短于 request idle timeout，累计时长超过绝对 deadline，断言请求按预算取消、任务状态失败/取消正确，且不留下临时输出。
+- 本轮不新增第二个 P2/P3：此项属于既有“整项下载缺少统一绝对 deadline”的同一根因与修复方向，本条仅追加更精确的 HTTP response 证据与测试要求。
+
+### 其他复核与执行边界
+
+- 已确认 boundedResponse() 在已知 Content-Length 超限时提前取消，在未知长度或 chunked 响应中逐字节计数并于越界时取消；没有发现单纯依靠 Content-Length 的上限漏洞。
+- 已静态检查 SteamContentDirectoryClient 的 session 默认值、boundedResponse() 流式读取、Manifest / Chunk URLRequest 的 timeoutInterval、Smoke Test 的 bounded response probe 与既有取消用例，并对照 Apple Foundation 文档的 request-idle timeout 与 resource-total timeout 定义。
+- 本批没有运行 CI、模拟器或 iPad 实机测试；没有注入按固定间隔持续发送的 mock slow-trickle 响应，也没有实测 URLSession 在 iOS 18 上的具体 timeout 行为。结论依据项目代码与 Apple 文档语义，未声称已完成真机复现。
+- 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
