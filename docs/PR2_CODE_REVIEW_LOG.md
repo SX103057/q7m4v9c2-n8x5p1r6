@@ -1844,3 +1844,33 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - ReadOnly、Hidden、UserConfig、VersionedUserConfig、CustomExecutable、InstallScript 等标志也不会改变当前下载文件的字节组装。对通用下载器而言，不自动应用 Steam 客户端的安装 / 用户配置行为可以是合理边界；尤其不应执行 Manifest 中的 InstallScript。本轮仅将可执行权限丢失登记为条件性兼容问题，没有把不执行 InstallScript 误报为缺陷。
 - 本批只进行了 Swift 源码、现有测试与上游 flag / 类似项目行为的静态核对，没有运行 CI、模拟器或 iPad 实机测试，也没有构造真实 Steam Manifest 进行设备复现。
 - 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
+
+
+## 2026-12-25 续审批次（四十一）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：0a9c996372292ef04eba071a03840cf6fb71c276；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged，分支 HEAD 与 PR HEAD 一致。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 41 个提交、落后 0 个提交；差异仅为审查日志，应用源码、测试和工作流未发生变化。
+- 本批只读检查 Steam Depot Chunk 的 AES-256-CBC 解密顺序、编码识别、Depot Key 存在时的明文 / 密文分流，以及 Steam / Supply Station 两条实际数据源调用链。重点与既有压缩长度、Adler32、LZMA 输入消耗及 CDN 2xx 内容校验问题区分。仅追加本日志。
+
+### 新增发现
+
+#### P3 — Depot Key 存在时，Chunk 密文长度若恰好等于未压缩长度，会被提前误判为 raw 并跳过解密
+
+- Valve Steamworks 官方 SteamPipe 文档说明：内容在下载前一直处于加密状态；SteamPipe 将文件拆分成约 1 MB 的 Chunk，每个 Chunk 在上传到内容分发系统前被压缩并加密，客户端下载时才解密和展开。参考：https://partner.steamgames.com/doc/sdk/uploading （“Introduction to the SteamPipe Content System”与“Game Content Structure - Best Practices”）。
+- SteamDB 对 Steam 下载流程的技术说明同样描述每个 Chunk 先用 LZMA 压缩，再用 depot 的 AES-256 key 加密。参考：https://steamdb.info/blog/steam-download-system/ 。
+- SteamKit 的 DepotChunk.Process() 对有 depotKey 的输入先解开头 16-byte encrypted IV，再以该 IV 执行 AES-256-CBC / PKCS#7 解密，之后才识别 VSZa / VZa / ZIP 格式并解压；不会先以输入长度等于未压缩长度为由把网络响应当作明文。参考：https://github.com/SteamRE/SteamKit/blob/master/SteamKit2/SteamKit2/Steam/CDN/DepotChunk.cs 。
+- 当前项目 SteamDepotChunkProcessor.decrypt() 在 AES framing 前调用 detectEncoding(encryptedChunk, expectedLength)。detectEncoding() 若发现 data.count == expectedLength 就返回 .raw；decrypt() 随即原样返回，不再调用 decryptAES256CBCWithEncryptedIV()。外层 decode() 之后只会看到字节数正确，再计算 Adler32。
+- AES-CBC 的 Steam framing 包含 16-byte encrypted IV，以及带 PKCS#7 padding 的 CBC ciphertext。完整传输长度为 16 + 16 × (floor(clearCompressedPayloadLength / 16) + 1)，因此长度必然按 16-byte 对齐；当压缩后数据长度落在与某个未压缩长度对应的填充区间时，密文总长度可能恰好等于 Manifest 的 uncompressedLength。对这种合法密文，当前代码会把密文当作 raw；长度检查通过，但 Adler32 是针对解密后原始数据计算的，通常会不匹配，从而使有效 Chunk 下载失败。该问题是条件触发的解码拒绝，不是已证实的静默内容损坏；本轮没有取得触发此长度关系的真实 Steam CDN 样本。
+- Steam 与 Supply Station 调用链均将资源端点返回的 Chunk 字节原样交给共享 decoder：Steam downloadChunkPayload() 的返回数据传给 persistDepotPayload()；Supply Station fetchChunk() 调用 fetchBytes() / requestBytes()，成功时直接返回 HTTP response data，没有在本地先解密，再由 SteamDepotResourceSource 携带 32-byte depotKey 调用同一 persistDepotPayload()。因此现有 Supply Station source 也没有在传给 decoder 前把这些字节转换成已解密的 raw chunk。
+- 现有 testRawChunkDecodeAndChecksum() 不仅测试无 key 的 raw 数据，还使用全零 32-byte key 断言 15-byte raw 数据在 key 存在时也必须原样接受。这个 fixture 证明了代码当前的明文优先分支，但不代表 SteamPipe 线上传输格式；测试没有覆盖有效 AES 密文的 wire length 恰好等于 expected uncompressedLength 的情形。此前 Round 39 仅记录该测试与 raw 解码行为，没有将其与 SteamPipe “所有内容下载前保持加密”的协议约束对照，本轮属于新发现。
+- 定级条件性 P3：仅当合法加密 Chunk 的传输字节数恰好等于其未压缩长度时触发；触发后该 Chunk 的解码会失败，当前没有对应真实 CDN 样本，故保留条件性定级。
+- 建议：当 Depot Key 存在时，SteamPipe 密文路径应先按协议验证 AES framing 并解密，再对解密后的内容识别 VZip / VZstd / ZIP 等格式；若确需支持某个明确返回已解密内容的外部来源，应在 resource source 中用显式传输模式表达，不要用密文长度或 magic 字节碰撞来猜测加密状态。将现有“有 key 时接受 raw”的测试改为明确的已解密来源模式测试，并新增一个 AES 加密 fixture，使 wire payload 长度等于 Manifest uncompressedLength，确认其仍先解密、再通过长度与 Adler32 检查。
+
+### 未发现问题 / 既有项目边界
+
+- 本轮确认 CBC 实现的基本结构与 SteamKit 对照一致：首个 16-byte 块使用 AES-256-ECB 解出 IV，后续数据使用 AES-256-CBC / PKCS#7；这不是 AES-GCM 协议。本轮没有发现新的 key 长度、IV 派生或 CBC padding 错误。
+- 本轮不重复登记 Round 36 的 compressedLength 未核对、VZip LZMA wrapper 未确认完整消费输入、Round 32 的 HTTP 2xx 损坏内容不触发 CDN host fallback；本问题发生在解码器的解密前格式识别阶段，根因与它们不同。
+- 本批只进行了 Swift 源码、现有测试、SteamKit 实现与 Valve Steamworks 文档的静态对照，没有运行 CI、模拟器或 iPad 实机测试，也没有使用真实 CDN Chunk 进行长度碰撞复现。
+- 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
