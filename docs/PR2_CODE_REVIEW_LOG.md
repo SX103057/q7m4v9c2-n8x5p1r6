@@ -1978,3 +1978,27 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 已静态检查 ContentView 版本解析与任务入队、SteamCMAnonymousClient 作者快照请求、SteamWorkshopManifestResolver、DownloadTaskStore 任务验证、SteamAnonymousDownloadTaskHandler 执行、SteamAppInfoParser 的 Workshop Depot 映射，以及 SteamDepotManifest 的下载后身份校验。
 - 本批没有运行 CI、模拟器或 iPad 实机测试；没有 mock Steam CM 验证跨 AppID 的 GetItemInfo 返回差异，也没有声称在线上已观察到候选错配。
 - 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
+## 2026-12-25 续审批次（四十六）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：5927aa128cde3a5b2ae25d6fd7a130cfdc00f19a；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged，分支 HEAD 与 PR HEAD 一致。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 46 个提交、落后 0 个提交；当前差异仅为审查日志。
+- 本轮沿 PICS AppInfo 到 SteamPipe 请求链，核对 consumer AppID、AppInfo workshopdepot、实际 DepotID、Manifest Request Code、Depot Key、CDN AuthToken、CDN manifest URL 和下载后 Manifest 身份校验。
+
+### 复核结论
+
+- PICS `requestWorkshopDepotMetadata(appID:)` 对当前请求 AppID 读取 AppInfo，并通过 `SteamPICSPayloadParser.productInfo(responseBodies:requestedAppID:)` 过滤目标 AppID；合法 AppInfo 中 `depots.workshopdepot` 被解析为可选 UInt32。零值 / 缺失保留为 nil；非标量、非数字、越界值与冲突重复 Key 会被拒绝，不会悄悄转换成另一个 DepotID。
+- 对已解析出 Workshop DepotID 的情况，下载执行器使用 `consumerAppID` 作为 AppID，并使用 AppInfo 返回的 workshopDepotID 作为实际 depotID。CDN directory / server selection 按 consumer app 的 AppID 查询；Manifest 和 chunk URL 则使用实际 DepotID；这一分工符合协议字段语义，不应要求 AppID 必须等于 DepotID。
+- `CMsgClientGetDepotDecryptionKey` 的 schema 定义 field 1 为 depot_id、field 2 为 app_id，当前请求构造器按此顺序写入；`CContentServerDirectory.GetManifestRequestCode` 的字段顺序为 app_id、depot_id、manifest_id、app_branch，构造器也保持一致，并只在非 public 分支发送 app_branch；`GetCDNAuthToken` 的字段顺序为 depot_id、host_name、app_id，构造器匹配 schema。协议参考：https://github.com/SteamTracking/Protobufs/blob/b0fca8fcaa149fefd36969c0437227f67edb00ad/steam/steammessages_clientserver_2.proto ；https://github.com/SteamTracking/Protobufs/blob/b0fca8fcaa149fefd36969c0437227f67edb00ad/steam/steammessages_contentsystem.steamclient.proto 。
+- `downloadAndSaveDepot()` 在 Manifest Request Code、CDN AuthToken、Depot Key 请求中始终传入同一 consumer AppID 与解析出的 Workshop DepotID；CDN manifest URL 使用 DepotID / Mod ManifestID；收到的 Manifest 解包后，`persistDepotPayload()` 要求内部 depotID 与 manifestID 同时等于请求值，不匹配时拒绝继续组装文件。没有发现已解析 DepotID 在这条链中被错误替换或与另一个应用的 Depot 混用。
+- `SteamAppInfoMetadata.workshopDepotManifests` 解析的是 AppInfo 中实际 Workshop Depot 的游戏分支 Manifest 映射；其与 Workshop 作者快照中的 Mod 内容 ManifestID 并非相同身份空间。当前代码没有把该游戏 Depot ManifestID 替代 Mod ManifestID；resolver 仍使用作者快照 / 保存历史给出的 Mod ManifestID，并用游戏 AppInfo beta branch 名称做兼容性筛选。本轮未发现新的 ManifestID 混用路径。
+- AppInfo 中 `workshopdepot` 缺失或为零时，`SteamAnonymousDownloadTaskHandler` 仍使用 `consumerAppID` 作为 effective DepotID。该 AppID-as-depot fallback 早期已有登记，未在本轮重复新增；它并不等同于“正常情况下 AppID 和 DepotID 必须相同”。同样，Depot Key 获取失败后被宽泛 catch 转成 nil 的问题也已有 P2 记录，本轮不重复登记。
+- PICS 的可选 PackageInfo 访问成员检查只用于诊断，不作为下载授权或 Depot 选择依据；本轮没有发现其结果会改变 Manifest Request Code 请求或放宽 Steam 授权检查的路径。
+- 结论：本轮没有发现可独立确认的新缺陷。AppID / DepotID 的实际映射在成功取得有效 workshopdepot 时保持一致；缺失映射时的 fallback、Depot Key 备用节点 / 错误吞并仍由既有审查条目跟踪。
+
+### 测试与执行边界
+
+- 已静态检查 PICS requested-AppID 过滤、AppInfo `workshopdepot` 解析和异常 KeyValues 拒绝、三种 Steam CM 请求 protobuf 字段顺序、CDN manifest URL 参数、SteamPipe 调用方参数，以及落盘前 Manifest depotID / manifestID 的最终比较；对照对应 parser / request builder smoke fixtures 与既有日志。
+- 本批没有运行 CI、模拟器或 iPad 实机测试；没有真实 Steam 服务器授权探测、跨 AppID / DepotID 组合的在线测试或故障注入。结论仅限源码与协议 schema 静态核对。
+- 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
