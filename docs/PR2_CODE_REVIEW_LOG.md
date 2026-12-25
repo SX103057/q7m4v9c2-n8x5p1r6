@@ -2186,3 +2186,39 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 已静态检查 ContentView 的取消入口、drainDownloadQueue() / executeQueuedTask() 状态分支、DownloadTaskStore 状态转换、DownloadTaskExecutor 的两类输出目录清理、DownloadManager.DownloadProgressDelegate 的 staging / commit / cancellation 路径、SteamContentDirectoryClient 的 Chunk 临时目录 defer，以及 SteamDepotFileWriter 的 staging / rollback 路径。
 - 本批没有运行 CI、模拟器或 iPad 实机测试；没有执行取消 / deadline 故障注入，也没有实际生成临时文件来验证删除结果。结论仅限源码静态追踪，不声称完成运行时验证。
 - 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
+
+
+## 2026-12-25 续审批次（五十三）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：f7558323fac2597dcf0904d23e20ccfcd45bfb54；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged，分支 HEAD 与 PR HEAD 一致。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 53 个提交、落后 0 个提交；当前差异仅为审查日志。
+- 本轮检查进程终止与启动恢复的交界，重点核对 Direct Download 的 staging 文件、任务输出目录、任务记录与历史记录的提交顺序，以及现有恢复 / 清理测试。仅追加本日志。
+
+### 新增发现
+
+#### P3 — Direct Download 在进程突然终止后可能遗留 .part 暂存文件，重试会另建目录而不会回收旧文件
+
+- 生产下载路径由 SteamAnonymousDownloadTaskHandler.execute() 先调用 DownloadOutputDirectoryCleanup.createUniqueDirectory() 为单条任务预留 Documents/Downloads 下的独立任务目录，再把该目录名传给 DownloadManager.download(outputDirectoryName:)。DownloadManager 在该任务目录内创建 .workshop-download-<UUID>.part 文件，URLSession delegate 将收到的数据直接写入该暂存文件；只有 transfer 成功后才把它 move 为最终文件名。
+- 正常错误路径由 DownloadProgressDelegate.urlSession(_:task:didCompleteWithError:) 关闭 FileHandle 并尝试删除 stagingFileURL；任务取消时 DownloadManager 的 cancellation handler 会取消 URLSessionDataTask，并等待 delegate continuation 结束。因而网络错误或正常收到取消回调时，现有清理逻辑可以工作。
+- 但 .part 的删除依赖当前进程中的 URLSession delegate 回调。若应用进程在下载过程中崩溃或被系统 / 用户强制终止，当前进程内的 delegate 与 continuation 已不存在，不能依赖 didCompleteWithError() 随后执行；现有代码没有把 staging 路径或任务输出目录持久化到 DownloadTaskRecord，也没有在启动恢复时扫描并回收该类暂存文件。
+- ContentView.loadApplicationState() 调用 loadDownloadHistory() 与 taskStore.recoverAfterRelaunch()，然后协调 completed task 和 history；它没有执行 Downloads 目录扫描。DownloadTaskStore.recoverAfterRelaunch() 对没有精确匹配完成历史的 running 任务只写入 interrupted 状态与“重新执行时从头下载”的说明，不读取文件系统，也不清理旧任务目录。当前 DownloadOutputDirectoryCleanup.removeIfEmpty() 只对空目录执行非递归 rmdir；含有 .part 文件的目录不会被移除。
+- 用户从 interrupted 状态重试时，handler 再次以条目标题 / PublishedFileID 生成基础目录名并调用 createUniqueDirectory()。旧目录因为仍含 .part 文件而不是空目录，POSIX mkdir 会遇到 EEXIST；分配器随后改用带随机 UUID 后缀的新目录。旧 .part 文件因此不会被覆盖或自动回收，且没有历史记录行指向它；重复强制退出 / 重试可能累积多个孤立目录并占用 Documents 空间。删除 interrupted task 记录也只删除 task ledger 项，不会清理该非空目录。
+- 现有 runDirectDownloadCancellationProbe() 验证的是同一进程中用户取消后，delegate 回调删除 .part 的正常路径；测试使用未指定 outputDirectoryName 的 DownloadManager()，staging 文件位于 Downloads 顶层。directDownloadStagingFiles() 也只枚举 Downloads 的直接子项，不递归检查生产 handler 使用的任务子目录。没有发现模拟进程突然终止、恢复 running task 并核对嵌套任务目录残留的测试。
+- 建议：在启动前为每个任务目录建立可持久化的任务归属标记 / journal，并将明确的 staging 路径或目录标识关联到 task UUID；启动恢复时只对可验证为本应用创建、且所属任务已 interrupted / 不再运行的目录执行受限清理。至少应安全移除已知 .part 文件，再仅在目录确实为空时调用 rmdir；不能对 Downloads 任意目录递归删除，也不能仅凭目录名称猜测所有权。另一选择是让 staging 始终位于有独立所有权标记的专用临时根目录，并在恢复时按 journal 做幂等清理。
+- 建议增加生产路径级回归测试：在任务专属子目录中预置 .workshop-download-<UUID>.part 与 running task 记录，模拟新进程启动 / recoverAfterRelaunch()，验证只清理该 task 所拥有的暂存文件；同目录放入非跟踪用户文件时必须保留目录及该文件；重试时不应继续累积孤儿目录。现有正常取消测试仍应保留，确保 delegate cleanup 不退化。
+
+### 与既有问题的边界
+
+- Round 1 已记录的 P2“Steam Depot 多文件发布不是进程崩溃原子操作”关注 SteamDepotFileWriter 逐个发布最终文件、在进程终止后无法执行 rollback，以及可能遗留完整 / 部分 SteamPipe 任务目录。本轮 P3 关注另一条独立的数据路径：普通 Direct Download 的 URLSession .part 暂存文件在任务完成 move 之前因进程终止而失去 delegate 清理机会。两者涉及不同 writer、不同文件形态和不同清理入口，不重复登记同一个实现缺陷。
+- Round 10 已记录的 P2“启动恢复在历史读取或任务恢复失败后不会在本次进程重试”关注恢复标记过早置位、历史 I/O 故障导致状态误判；本轮即使假设历史读取和任务状态恢复均成功，Direct Download .part 仍不会被扫描或清除，故不是该 P2 的重复表述。
+- Round 52 已确认的 Direct Download 正常错误 / 正常取消回滚只覆盖 delegate 能执行的当前进程路径；本轮补充的是进程突然终止这一不同生命周期边界。
+
+### 其他恢复路径复核与执行边界
+
+- 当前 task ledger 只保存 task UUID、来源、工坊身份、method、状态、attempt、错误信息及可选 Steam branch / manifestID；没有输出目录名或 staging 文件路径。成功历史保存后，task UUID + source + sourceItemID + AppID + PublishedFileID 的精确匹配可将 running 恢复为 completed；缺少历史时保守恢复为 interrupted。
+- 已确认启动恢复对 queued / running 的状态处理有明确回归测试，且成功历史匹配要求 task UUID 和来源身份一致；没有发现不同 Mod / 不同来源的历史误认领为本任务成功。历史读取失败触发的误标与不重试问题仍按既有 P2 处理。
+- 本轮没有发现新的 deadline 持久化 / 重启执行机制；目前任务 deadline 本身尚未实现。当前进程终止后把原 running task 作为 interrupted、由用户显式从头重试，是现有产品路径；本轮不把“应用没有自动恢复网络下载”单独视为缺陷。
+- 本批为源码、历史审查记录和现有测试断言静态核对；没有运行 CI、模拟器或 iPad 实机测试，没有杀进程实测 .part 是否残留，也没有运行新的故障注入。结论是从 staging 写入与启动清理缺失的代码路径推导，不声称已实机复现。
+- 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
