@@ -2222,3 +2222,31 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 本轮没有发现新的 deadline 持久化 / 重启执行机制；目前任务 deadline 本身尚未实现。当前进程终止后把原 running task 作为 interrupted、由用户显式从头重试，是现有产品路径；本轮不把“应用没有自动恢复网络下载”单独视为缺陷。
 - 本批为源码、历史审查记录和现有测试断言静态核对；没有运行 CI、模拟器或 iPad 实机测试，没有杀进程实测 .part 是否残留，也没有运行新的故障注入。结论是从 staging 写入与启动清理缺失的代码路径推导，不声称已实机复现。
 - 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
+
+
+## 2026-12-25 续审批次（五十四）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：fdf670da86a573f6ff9bbeafad7c168ea6ff12ad；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged，分支 HEAD 与 PR HEAD 一致。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 54 个提交、落后 0 个提交；当前差异仅为审查日志。
+- 本轮检查 Direct Download、SteamPipe 和 Supply Station DIRECT / UGC 完成时，最终文件发布、历史记录持久化、任务状态更新三者之间的先后顺序与恢复证明。仅追加本日志。
+
+### 文件发布与历史记录的提交顺序复核（补充既有风险，不重复登记）
+
+- Steam 匿名 Direct Download 的顺序是：DownloadProgressDelegate 在 URLSession 传输结束后将 .part 文件 move 为最终文件名；DownloadManager.download() 检查取消状态并返回最终 URL；SteamAnonymousDownloadTaskHandler.execute() 随后调用 DownloadHistoryStore.record() 写入历史。
+- Steam 匿名 SteamPipe 的顺序是：SteamDepotFileWriter 完成 staging / 文件发布后，downloadAndSaveDepot() 返回已发布文件 URL；handler 随后才调用 DownloadHistoryStore.record()。Supply Station DIRECT 也先由 DownloadManager 发布最终文件，Supply Station UGC 则由 SteamDepotFileWriter 发布文件；两种路径均在资源完成后才执行 historyStore.record()。
+- 因此，在最终文件已发布、但历史记录尚未原子写入的短暂窗口内发生进程终止，文件可能已存在但没有 history entry。task ledger 此时仍是 running；启动恢复找不到精确 taskID / source / sourceItemID / AppID / PublishedFileID 历史匹配，会将该记录标记为 interrupted。当前恢复流程不会根据任务目录内容重建历史，也不会识别并回收此时已完整发布的文件。用户重新执行时，createUniqueOutputDirectory() 为重试分配另一个空目录，旧的完整文件可能继续留在 Documents/Downloads 中而不出现在下载历史里。
+- 历史记录成功写入后，ContentView 才在 handler 返回后把任务状态转换为 completed。这一顺序是合理的：若进程恰好在 historyStore.record() 成功、但 taskStore.transition(.completed) 前退出，启动恢复可以通过 history entry 中的 downloadTaskID 和精确来源身份将 running 任务恢复为 completed。现有 testDownloadTaskHistoryRecovery / testDownloadTaskStore 已验证精确 taskID、source、sourceItemID、AppID 和 PublishedFileID 匹配；不同任务、legacy 无 taskID 历史和跨来源历史均不能误认领。
+- DownloadHistoryStore.record() 在校验文件位于 Documents、为普通文件且路径安全后，构建带 taskID 的 entry，并通过 Data.write(options: .atomic) 保存历史索引。该原子写入保护历史文件本身，但它与前面的文件 move / Depot 多文件发布仍不是一个跨文件系统对象的原子事务；这不能消除两步之间的进程终止窗口。
+- 本轮没有将上述短暂窗口另立为 P3：Round 1 的 P2“Steam Depot 多文件发布不是进程崩溃原子操作”已明确记录“所有文件已落盘、历史尚未写入”可能留下完整而未索引的目录。本轮确认同一提交顺序还存在于 Direct Download 和 Supply Station DIRECT / UGC，但根因仍是“最终输出发布与历史索引缺少统一的崩溃恢复事务”，建议将该 P2 的修复验收范围扩展到所有 handler，而不是按来源重复编号。
+- Round 53 的 P3 .part 暂存文件问题仍然不同：它发生在 Direct Download 最终 move 之前，留下的是未完成响应体；本轮确认的是 move / SteamPipe 发布成功之后、history entry 写入之前可能遗留完整输出。两者清理策略也不同：前者应处理已登记 staging file；后者需要持久化发布意图 / 输出目录归属，并在恢复时安全地核对文件是否完整及是否可重新建档。
+- 建议为该既有 P2 增加跨组件事务 / 恢复协议：任务开始前持久化 task UUID 与专属输出目录归属；文件完成后先写入可恢复的 published / awaiting-history 记录，随后提交 history entry，最后标记任务 completed；启动时对未完成的发布意图按 task UUID 幂等核对文件路径、常规文件类型与必要完整性信息，选择安全补建历史或清理本次输出。不要只按条目标题 / PublishedFileID 匹配目录，也不要盲目递归删除 Downloads 下未登记目录。
+- 回归测试应分别模拟：文件发布后、history atomic save 前终止；history save 成功后、task completed 转换前终止；history save 明确失败但进程继续运行；重启后重复恢复两次。断言不会误标完成、不会丢失用户文件、不会产生不可追踪的重复副本，且恢复操作具有幂等性。
+
+### 其他复核与执行边界
+
+- 本轮确认 task ledger 的完成恢复依赖精确 task ID 和来源限定身份；历史记录不单凭同一 PublishedFileID 或相同 Mod 名称认领另一次任务。失败 / 取消 / interrupted 重试会增加 attempt 并分配新 queueOrder，但沿用原任务 UUID。
+- 现有测试覆盖任务状态恢复、历史 ID / 来源匹配、成功 DIRECT / UGC 传输与 history entry 创建；未发现模拟“发布后进程死亡、history 保存前”并在新进程恢复的跨组件故障注入测试。
+- 本批为当前分支源码、审查日志和测试断言的静态检查；没有运行 CI、模拟器或 iPad 实机测试，也没有执行进程终止 / 文件系统故障注入。结论不表示真实设备已复现该崩溃窗口。
+- 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
