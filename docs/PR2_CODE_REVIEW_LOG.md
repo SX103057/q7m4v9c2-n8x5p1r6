@@ -2060,3 +2060,33 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 已静态检查 SteamContentDirectoryClient.swift 的 Manifest / Chunk HTTP 状态分支、CDN server 排序与去重、SteamPipe 下载范围内的 serverList 复用、persistDepotPayload() 的 Chunk 顺序执行，以及 Smoke Test 的现有覆盖；并对照 RFC 6585 / RFC 9110 的状态码与 Retry-After 定义。
 - 本批没有运行 CI、模拟器或 iPad 实机测试；没有真实 Steam CDN 429 / 503 样本，也没有注入 Retry-After 的 mock HTTP 故障测试。结论仅限源码与协议行为静态核对。
 - 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
+
+
+## 2026-12-25 续审批次（四十九）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：384072c1a13c4ef2bf29577e9383ae5baa081b7c；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged，分支 HEAD 与 PR HEAD 一致。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 49 个提交、落后 0 个提交；当前差异仅为审查日志。
+- 本轮检查 Steam CDN Manifest / Chunk HTTP 错误状态分类与多节点错误汇总，重点确认 4xx / 5xx 是否采用不同重试策略，以及最终返回的 HTTP 状态是否能代表整个候选遍历的失败情况。仅追加本日志。
+
+### 新增发现
+
+#### P3 — SteamPipe Manifest / Chunk 的最终 HTTP 错误只保留最后一个响应状态，可能掩盖前面更有诊断价值的失败
+
+- downloadManifestPayload() 与 downloadChunkPayload() 都使用单个可变变量 lastHTTPStatus。每当某个 CDN 普通请求或带 AuthToken 的请求返回非 2xx、且不是 401 / 403 时，就直接把该响应状态写入 lastHTTPStatus，然后继续尝试剩余 endpoint / CDN server。
+- 候选遍历完成后，如果没有更高优先级的 AuthToken provider error 或 sawAuthorizationFailure，两个方法都只抛出 SteamContentDirectoryError.httpStatus(lastHTTPStatus)。因此该错误不是按状态类别、出现次数或失败原因选择，而是纯粹采用最后一次被记录的 HTTP 状态。
+- 例如，前面的 CDN 节点返回 429 或 503，随后节点返回 404，而最后一次响应恰好是 404，最终向调用方暴露的就是 HTTP 404。前面发生的速率限制或服务暂不可用会从最终错误类型 / 文案中消失。反过来，最后一个节点的偶发 503 也可能覆盖前面更一致的 400 / 410 响应。每个节点的状态虽有诊断日志，但上层抛出的 task error 只包含单一的最后状态码，不能准确概括本次候选遍历的多种失败。
+- 这会降低故障判断准确性：用户或上层重试逻辑可能根据最后一个 404 判断内容不存在，而实际候选列表中曾出现 429 / 503；也可能把单节点最后的临时故障误当作整组节点一致失败。该问题影响 Manifest 与 Chunk 两条路径，普通 URL 与带 AuthToken 的 URL 遍历都存在相同的 last-response-wins 模式。
+- 本轮没有将所有非 401 / 403 的 4xx 都判定为必须立即终止。HTTP 404 不表示该资源必然永久不存在，也可能只是当前 CDN 副本尚未缓存；对不同 CDN 节点继续尝试具有合理性。RFC 9110 将 4xx 定义为客户端错误类别，并明确 410 才表示资源在源站很可能永久不可用；这些语义本身并不能证明任意一个边缘节点的 404 就应终止整个副本遍历。参考：https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5 。
+- 建议：保留整个候选遍历的结构化状态记录（至少按状态码 / endpoint 类别汇总），并采用明确、可测试的最终错误选择规则；例如在没有授权拒绝时保留出现过的 429 / 503 信号，不让后续普通 404 静默覆盖，并在日志 / task error 中区分“单节点错误”与“所有候选均失败”。为 503→404、429→404、404→503、多个节点同码、混合 HTTP 与 transport failure 增加 mock HTTP 测试，断言最终诊断不会仅由最后一个响应偶然决定。
+- 现有 Smoke Tests 覆盖 bounded HTTP response、URL 构造和 redirect policy，但未发现实际驱动 Steam downloadManifestPayload() / downloadChunkPayload() 多 CDN 状态混合的 mock 测试，也未覆盖 lastHTTPStatus 的状态选择规则。
+
+### 其他复核与执行边界
+
+- 对 HTTP 状态分类的复核结果：当前 Steam CDN Manifest / Chunk 除 401 / 403 外，其他状态都继续尝试后续 endpoint / CDN server；404 的跨副本 failover 可能是合理行为。没有 Steam CDN 实际状态样本支持把 400、404、410、413 或 416 一概改成 terminal，因此本轮不单独登记“所有 4xx 均应终止”的问题。
+- Round 48 的 429 / 503 Retry-After 与跨 Chunk host cooldown 缺失，关注的是后续请求计划；本轮关注遍历结束时多个响应状态被覆盖后的最终错误表示。两者是不同问题，不重复登记。
+- Round 32 的 2xx 内容无效后不触发 CDN host fallback、Round 47 的 CDN AuthToken AccessDenied 被捕获后继续尝试其他 host，也均属于不同错误分支，本轮不重复登记。
+- 已静态检查 SteamContentDirectoryClient.swift 的 Manifest / Chunk 普通 HTTP 与 AuthToken URL 分支、lastHTTPStatus 的所有赋值点和最终返回顺序、DownloadTaskStore 的错误消息持久化入口，以及现有 Smoke Test 覆盖；并对照 RFC 9110 对 4xx / 404 / 410 的定义。
+- 本批没有运行 CI、模拟器或 iPad 实机测试；没有注入多 CDN 节点混合 HTTP 状态的 mock 测试，也没有真实 Steam CDN 故障样本。结论仅限源码与标准语义静态核对。
+- 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
