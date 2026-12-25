@@ -2,7 +2,7 @@ name: iOS Build
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/pics-workshop-depot, feat/pics-workshop-depot-integrated]
     paths-ignore:
       - "README.md"
       - "PROJECT_CONTEXT.md"
@@ -25,7 +25,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-26-intel
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -71,13 +71,23 @@ jobs:
             -I Vendor/CZlib -I Vendor/CLZMA \
             -I "$ZSTD_PREFIX/include" \
             WorkshopDownloader/Core/Downloads/DownloadManager.swift \
+            WorkshopDownloader/Core/Downloads/DownloadHistoryStore.swift \
+            WorkshopDownloader/Core/Downloads/DownloadArchiveExporter.swift \
+            WorkshopDownloader/Core/Downloads/DownloadTaskStore.swift \
+            WorkshopDownloader/Core/Downloads/DownloadTaskExecutor.swift \
+            WorkshopDownloader/Core/Downloads/SupplyStationDownloadTaskHandler.swift \
+            WorkshopDownloader/Sources/SupplyStation/SupplyStationModels.swift \
+            WorkshopDownloader/Sources/SupplyStation/SupplyStationAPIClient.swift \
+            WorkshopDownloader/Sources/SupplyStation/SupplyStationDownloadSession.swift \
             WorkshopDownloader/Core/Sources/WorkshopSource.swift \
             WorkshopDownloader/Core/Models/WorkshopItem.swift \
             WorkshopDownloader/Core/Manifest/SteamDepotManifest.swift \
             WorkshopDownloader/Core/Manifest/SteamDepotManifestArchive.swift \
             WorkshopDownloader/Sources/Steam/SteamCMProtocol.swift \
             WorkshopDownloader/Sources/Steam/SteamCMAnonymousClient.swift \
+            WorkshopDownloader/Sources/Steam/SteamAppInfoParser.swift \
             WorkshopDownloader/Sources/Steam/SteamContentDirectoryClient.swift \
+            WorkshopDownloader/Sources/Steam/SteamWorkshopClient.swift \
             Tests/ManifestParserSmokeTests.swift \
             "$RUNNER_TEMP/zipinflate.o" "$RUNNER_TEMP/lzmadec.o" "$RUNNER_TEMP/lzma-wrapper.o" -lz \
             -L "$ZSTD_PREFIX/lib" -lzstd \
@@ -101,18 +111,80 @@ jobs:
           "$RUNNER_TEMP/manifest-parser-tests" \
             --direct-download-probe "http://127.0.0.1:$PORT/fixture.bin" \
             --direct-download-cancel-probe "http://127.0.0.1:$PORT/slow.bin" \
-            --direct-download-status-probe "http://127.0.0.1:$PORT/not-found.bin"
+            --direct-download-status-probe "http://127.0.0.1:$PORT/not-found.bin" \
+            --direct-download-partial-probe "http://127.0.0.1:$PORT/partial.bin" \
+            --direct-download-limit-probe "http://127.0.0.1:$PORT/" \
+            --bounded-response-probe "http://127.0.0.1:$PORT/" \
+            --skip-smoke-tests
 
       - name: Probe Steam live content-server directory (non-blocking)
         continue-on-error: true
         run: |
-          "$RUNNER_TEMP/manifest-parser-tests" --live-directory-probe
+          "$RUNNER_TEMP/manifest-parser-tests" --live-directory-probe --skip-smoke-tests
+
+      - name: Probe public Steam PICS AppInfo for Workshop depot mapping (non-blocking)
+        continue-on-error: true
+        timeout-minutes: 8
+        run: |
+          "$RUNNER_TEMP/manifest-parser-tests" --live-pics-appinfo-probe --skip-smoke-tests
 
       - name: Probe Steam anonymous CM authorization for public Workshop UGC (non-blocking)
         continue-on-error: true
         timeout-minutes: 3
         run: |
-          "$RUNNER_TEMP/manifest-parser-tests" --live-anonymous-cm-manifest-probe
+          "$RUNNER_TEMP/manifest-parser-tests" --live-anonymous-cm-manifest-probe --skip-smoke-tests
+
+      - name: Probe STS2 anonymous Manifest authorization (non-blocking)
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          "$RUNNER_TEMP/manifest-parser-tests" --live-sts2-manifest-authorization-probe --skip-smoke-tests
+
+      - name: Probe public STS2 Steam Workshop browse and query fields (non-blocking)
+        continue-on-error: true
+        timeout-minutes: 1
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/manifest-parser-tests" --live-sts2-workshop-browse-probe --skip-smoke-tests
+
+      - name: Probe STS2 Workshop search directly through anonymous Steam CM (non-blocking)
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          "$RUNNER_TEMP/manifest-parser-tests" --live-sts2-cm-workshop-query-probe --skip-smoke-tests
+
+      - name: Probe STS2 Workshop dependencies through anonymous Steam CM (non-blocking)
+        continue-on-error: true
+        timeout-minutes: 4
+        run: |
+          "$RUNNER_TEMP/manifest-parser-tests" --live-sts2-cm-prerequisite-probe --skip-smoke-tests
+
+      - name: Probe Minty Spire 2 RequiredItems and BaseLib link (non-blocking)
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          "$RUNNER_TEMP/manifest-parser-tests" --live-sts2-minty-prerequisite-probe --skip-smoke-tests
+
+      - name: Probe public Spire Supply Station STS2 catalog and item detail (non-blocking)
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          "$RUNNER_TEMP/manifest-parser-tests" --live-supply-station-catalog-probe --skip-smoke-tests
+
+      - name: Probe public Spire Supply Station download descriptor (non-blocking)
+        continue-on-error: true
+        timeout-minutes: 2
+        run: |
+          "$RUNNER_TEMP/manifest-parser-tests" --live-supply-station-descriptor-probe --skip-smoke-tests
+
+      - name: Probe selected Spire Supply Station UGC file transfer (manual opt-in)
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.supply_station_published_file_id != '' }}
+        continue-on-error: true
+        timeout-minutes: 8
+        env:
+          PUBLISHED_FILE_ID: ${{ inputs.supply_station_published_file_id }}
+        run: |
+          "$RUNNER_TEMP/manifest-parser-tests" --live-supply-station-ugc-download-probe "$PUBLISHED_FILE_ID" --skip-smoke-tests
 
       - name: Package unsigned IPA
         run: |
