@@ -1874,3 +1874,28 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 本轮不重复登记 Round 36 的 compressedLength 未核对、VZip LZMA wrapper 未确认完整消费输入、Round 32 的 HTTP 2xx 损坏内容不触发 CDN host fallback；本问题发生在解码器的解密前格式识别阶段，根因与它们不同。
 - 本批只进行了 Swift 源码、现有测试、SteamKit 实现与 Valve Steamworks 文档的静态对照，没有运行 CI、模拟器或 iPad 实机测试，也没有使用真实 CDN Chunk 进行长度碰撞复现。
 - 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
+
+
+## 2026-12-25 续审批次（四十二）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：082fd7907b6c67a58cbdad48994e682d7a71b5ae；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged，分支 HEAD 与 PR HEAD 一致。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 42 个提交、落后 0 个提交；当前差异仅为审查日志。
+- 本轮只读检查任务取消刚开始时的 Steam Workshop 详情解析链：DownloadTaskExecutor 到 SteamAnonymousDownloadTaskHandler、SteamWorkshopClient.fetchDetails()、CM 请求 / Web API fallback、boundedResponse() 与重试等待，以及 Supply Station handler 的入口取消检查。重点确认取消是否会被错误吞掉并继续请求、写文件或写入成功历史。此前已检查的队列取消、Depot Chunk 中断、writer rollback 与 QR 登录重试问题不在本轮重复登记。仅允许追加本日志。
+
+### 取消边界核验：未发现新增问题
+
+- ContentView.executeQueuedTask() 将正在执行的传输任务保存为 activeTransferTask，UI 取消按钮取消该 Task；执行结果按 CancellationError、Task.isCancelled 或 URLError.cancelled 识别取消状态。队列 worker 等待当前传输收尾后再处理后续 queued 项目。
+- SteamAnonymousDownloadTaskHandler.execute() 在详情查询前检查任务类型和记录身份；SteamWorkshopClient.fetchDetails() 先请求 Steam CM 的 PublishedFileDetails。CM 请求由 performServiceMethod() 的 cancellation handler 管理，取消时关闭对应 WebSocket 和 URLSession；CM 请求失败时，fetchDetails() 先捕获 CancellationError，再检查 Task.isCancelled，避免把取消误当普通 CM 故障并进入 Web API fallback。
+- Steam Web API fallback 使用 responseWithRetry()；底层 boundedResponse() 调用 URLSession 异步 bytes(for:)。遇到可重试网络错误时，重试等待使用 Task.sleep；取消等待会抛出 CancellationError，不会正常推进下一次 retry。取消型 URLError 也不在 retryable 集合中，因此不作为普通网络错误重试。
+- SteamAnonymousDownloadTaskHandler 在 fetchDetails() 返回后立即执行 Task.checkCancellation()，之后才会解析 direct / SteamPipe 方式并创建输出目录；取消发生在详情等待阶段时，不会继续走后续输出目录创建与文件写入。
+- SupplyStationDownloadTaskHandler 的 execute() 在入口和关键异步步骤后执行 Task.checkCancellation()；UGC 路径在建立资源源后再次检查取消，随后才预留输出目录并进入共享 Depot 下载器。直接下载入口由 DownloadManager.download() 自身在开始阶段检查取消，并使用 URLSession task cancellation handler。
+- 本轮没有发现 Steam 详情请求在取消后继续转入 Web API、取消错误被误分类为普通失败、取消发生在详情查询阶段仍创建下载目录，或由该阶段继续写入成功历史的新路径。
+- 已登记的 QR 登录重试 Task 未随 sheet dismiss 取消（早期 P2）属于另一独立认证界面问题；本轮未检查其修复状态，也不重复登记。此前已登记的 Steam / Supply Station 下载取消、writer 回滚和跨状态存储边界同样不重复计数。
+- 本轮为源码静态审查，没有运行 CI、模拟器或 iPad 实机测试，也没有执行真实 Steam CM / Web API 网络取消试验。
+
+### 本批结论
+
+- 本轮新增缺陷：0 项。
+- 仅追加本审查记录；未修改应用源码、测试、工作流、main、PR 状态、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
