@@ -2031,3 +2031,32 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 已静态检查 `SteamContentDirectoryClient.swift` 的 Manifest / Chunk 401/403 分支、AuthToken provider 的捕获与最终错误归类，`SteamCMAnonymousClient.swift` 的 GetCDNAuthToken 与 CM 候选循环，以及现有 Smoke Test 对应覆盖范围。
 - 本批没有运行 CI、模拟器或 iPad 实机测试；没有真实 Steam EResult 15 注入、CDN 多主机故障注入或在线授权验证。结论仅限源码静态路径，不声称实测发生了跨主机授权成功。
 - 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
+
+
+## 2026-12-25 续审批次（四十八）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：fbec8f0e1de032f2bfd492936eddadd7dd0e4b52；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged，分支 HEAD 与 PR HEAD 一致。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 48 个提交、落后 0 个提交；当前差异仅为审查日志。
+- 本轮只读检查 Steam CDN Manifest / Chunk 的非 2xx HTTP 响应处理，重点检查 429 / 503 限流与服务不可用响应中的 Retry-After 是否被处理，以及后续 Chunk 是否重复访问已限流节点。仅追加本日志。
+
+### 新增发现
+
+#### P3 — SteamPipe Chunk 下载没有处理 CDN 429 / 503 的 Retry-After，也没有在同一次 Depot 下载中暂时避开已限流节点
+
+- RFC 6585 将 HTTP 429 定义为 rate limiting；响应可以包含 Retry-After，指示客户端再次请求前应等待多久。RFC 9110 说明 503 响应中的 Retry-After 表示服务预计不可用的时间，并规定该字段可以是 HTTP-date 或 delay-seconds。协议参考：https://www.rfc-editor.org/rfc/rfc6585.html#section-4 ；https://www.rfc-editor.org/rfc/rfc9110.html#section-10.2.3 。
+- downloadChunkPayload() 对 401 / 403 单独走授权处理；其他所有 HTTP 状态码只记录到 lastHTTPStatus 并继续尝试当前主机的下一个 endpoint / 后续 CDN server。代码没有读取 HTTPURLResponse 的 Retry-After 响应头，也没有针对 429 或 503 设置等待期限、主机冷却时间或状态记录。downloadManifestPayload() 对非 401 / 403 的处理相同。
+- 单次 SteamPipe Depot 下载在 downloadAndSaveDepot() 中先取得一份 cdnServers，之后每次 fetchChunk 都把同一份 serverList 传入 downloadChunkPayload()。每次调用都会从该数组的第一个 server 重新开始遍历；decodeServers() 按 weightedLoad 排序后保留服务器列表，但下载器没有在某个 server 返回 429 / 503 后把它从本次下载的后续候选中临时降权或冷却。
+- persistDepotPayload() 通过顺序 for 循环逐个下载 manifest.uniqueChunks。因此，当某个较优先 CDN server 对一个 Chunk 返回 429 / 503，而后续 server 成功提供该 Chunk 时，下一个 Chunk 仍会从同一列表头部立即重新请求此前返回 429 / 503 的 server。若服务端在响应中提供 Retry-After，该值也不会影响这一后续请求。若限流范围跨越同一用户、资源或一组服务器，继续快速向同一组服务器发请求可能增加无效往返并延长整项 Mod 的下载时间。
+- RFC 6585 明确说明限流可以按单资源、整个服务器或一组服务器计数；因此，切换 CDN host 不保证避开同一限流范围。本轮没有观察到真实 Steam CDN 返回 429 / 503，也没有证明实际 Steam 节点的限流范围或 Retry-After 使用情况。该问题是由可确认的请求循环与 HTTP 状态处理推导出的条件性 P3，不声称线上已发生限流或下载失败。
+- 现有 Smoke Tests 覆盖 CDN URL 生成、重定向策略、bounded HTTP response 和 Supply Station 自身 token 刷新，但没有确定性 mock 测试驱动 Steam downloadChunkPayload() 的 429 / 503 响应，验证 Retry-After 被读取、同一次 Depot 下载的后续 Chunk 不再立即访问冷却节点。该测试缺口与本轮观察到的状态管理缺失相对应。
+- 建议：对 429 / 503 解析并验证 Retry-After（支持 HTTP-date 与 delay-seconds，且设置合理上限）；在单次 Depot 下载范围内记录带冷却期的 CDN host / endpoint，并让后续 Chunk 优先选择未冷却节点。冷却信息应只存在于当前下载内存状态，不写入持久任务或日志。为 429 带 / 不带 Retry-After、503 带 Retry-After、冷却过期、后续 Chunk 不再立即访问已冷却节点补充 mock HTTP 集成测试。
+- 本轮未把“非 401 / 403 状态继续尝试其他 CDN server”本身判为缺陷：404 / 5xx 在某个边缘节点上的短暂缺失或故障可能由其他 server 成功提供，保留备用节点是合理的。问题限定于已明确给出等待提示、或明确表示请求速率受限的响应没有影响后续 Chunk 请求计划。
+
+### 其他复核与执行边界
+
+- Round 32 已登记的 2xx 响应内容损坏后不触发 CDN host fallback 与本轮 HTTP 429 / 503 响应处理及跨 Chunk 冷却缺失不同，不重复登记。Round 47 的 CDN AuthToken AccessDenied 被宽泛 catch 后继续尝试其他 host 也属于另一错误分支。
+- 已静态检查 SteamContentDirectoryClient.swift 的 Manifest / Chunk HTTP 状态分支、CDN server 排序与去重、SteamPipe 下载范围内的 serverList 复用、persistDepotPayload() 的 Chunk 顺序执行，以及 Smoke Test 的现有覆盖；并对照 RFC 6585 / RFC 9110 的状态码与 Retry-After 定义。
+- 本批没有运行 CI、模拟器或 iPad 实机测试；没有真实 Steam CDN 429 / 503 样本，也没有注入 Retry-After 的 mock HTTP 故障测试。结论仅限源码与协议行为静态核对。
+- 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
