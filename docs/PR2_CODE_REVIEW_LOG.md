@@ -1736,3 +1736,45 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - Manifest Metadata 的 `cb_disk_original`、`cb_disk_compressed`、`unique_chunks`、`crc_clear` 为 optional；本轮没有将忽略这些字段误判为协议必需校验缺陷。
 - 本批只做源码、测试和上游 schema 静态对照，没有运行 CI、模拟器或 iPad 实机测试。
 - 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
+
+
+## 2026-12-25 续审批次（三十八）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：10c07b80842c0d285dc74dbd9247dc125474ef66；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged，GitHub 返回 mergeable=true。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，写入前分支领先 38 个提交、落后 0 个提交；差异仍只有审查日志，应用源码未变化。
+- 本批只读检查 Manifest repeated file / chunk 条目的路径去重、Chunk ID 去重、跨文件共享 chunk 的验证，以及 ContentManifestPayload.FileMapping.size 的 optional/presence 语义。仅追加本日志，不修改应用代码或测试。
+
+### 重复路径与共享 Chunk 核对
+
+- SteamDepotFileWriter.writeAllEntries() 在写入 staging 前为普通文件路径建立 filePaths 集合；相同输出文件路径重复出现会立即拒绝。目录路径由 directoryPaths Set 去重；如果普通文件路径与显式目录路径或其隐式父目录冲突，也会在 staging / commit 前拒绝。
+- 对大小写不同但在目标文件系统上可能映射到同一位置的文件名，预检 Set 不一定认为字符串相同；然而普通文件先写入独立 staging，单文件 writer 会检查 staging 目标是否已存在，最终 commit 也会再次检查目标是否出现。因此没有发现同名别名会静默覆盖前一个文件的路径；遇到文件系统级碰撞时，预期结果是任务失败并清理 staging，而不是覆盖。
+- SteamDepotManifest.uniqueChunks 按 Chunk SHA identifier（Data）去重，并保留首次出现的 Chunk 描述。跨不同文件共享同一 Chunk ID 是正常去重场景；每个文件组装时仍使用其自身 Chunk descriptor，逐项核对解压长度、Adler32、offset 连续性，并在文件 SHA-1 非空时核对整文件摘要。因此，如果同一 Chunk ID 在不同文件映射中出现不同的 uncompressedLength 或 checksum，下载可能先按首个描述取得一次数据，但后续文件 staging 会因长度 / Adler32 不匹配而失败；writeAllEntries() 在全部文件 staging 完成前不会开始发布文件，不会静默写出冲突内容。
+- 相同 Chunk ID 的 compressedLength 未被下载路径核对，是第三十六批已登记的独立校验缺口；本轮不重复计数。不同文件的 offset 属于文件内位置，不应被误当成 Chunk 内容身份的一部分。
+- 本轮没有发现新的重复路径覆盖或跨文件共享 Chunk 静默串数据缺陷。相关测试有共享 Chunk 去重（testValidManifestAndUnknownFields() / testManifestDirectoryEntries()）和文件组装长度 / Adler32 校验（testFileAssemblyRejectsInvalidChunks()）；没有专门测试同一 Chunk ID 但不同 checksum / uncompressedLength 的多文件冲突，不过现有写入路径在 staging 时会执行相应检查。
+
+### 新增发现
+
+#### P3 — Manifest FileMapping.size 是 optional，但 parser 对所有条目强制要求字段显式出现
+
+- 官方 Steam schema steam/content_manifest.proto 将 ContentManifestPayload.FileMapping.size 定义为 optional uint64 size = 2，而不是 required 字段。Proto2 的 optional 数值字段允许在线路数据中完全省略；读取未设置字段时，其默认值为数值零。官方 Proto2 语言指南明确说明：未设置 optional 字段不会序列化到 wire，并且数字字段 getter 返回默认值 0。参考：https://github.com/SteamTracking/Protobufs/blob/master/steam/content_manifest.proto 、https://protobuf.dev/programming-guides/proto2/ 。
+- 当前 SteamDepotManifestParser.parseFile()（约第 701–754 行）将字段 2 保存到 size: UInt64?，之后无条件要求该值存在；字段不存在时即使该映射是合法的零字节普通文件或目录项，也会抛出解析错误。
+- 零字节文件和目录本身由下游模型支持：SteamDepotFileAssembler.write() 对 file.size == 0 且没有 Chunk 的普通文件执行空文件写入；目录条目由 flags=64 单独表示，不作为普通输出文件组装。当前 parser 的强制 presence 检查发生在这些后续逻辑之前，因此会阻止这两类省略零值字段的记录进入下游。
+- SteamKit 的 ParseProtobufManifestPayload() 直接将解析后的 file_mapping.size 传入 FileData，没有额外要求 size 字段必须显式存在；proto2 解析器对未设置数值字段提供零默认值。参考：https://github.com/SteamRE/SteamKit/blob/master/SteamKit2/SteamKit2/Types/DepotManifest.cs 。这是一种兼容性对照，不证明 Valve 的每一个真实 manifest 都会省略 size。
+- 因而，若服务端对零值 size 采用合法的“省略默认值”编码，当前实现会拒绝整个 Manifest，即使其中仅包含一个零字节文件或目录条目。它不会导致内容被错误写出；影响是对符合 proto2 optional 语义的某些 Manifest 产生不必要的解析失败。尚未取得真实 Steam CDN manifest 样本证明服务端确实省略该字段，故定为条件性 P3。
+- 建议：将未设置的 size 按协议默认值解析为 0，并依靠现有 chunk range / file size / writer 约束拒绝“非零 Chunk 却声明零大小”等矛盾；或者明确限定只有目录 / 无 Chunk 的空文件映射可以省略 size。增加 wire fixture：目录 flags=64 且没有字段 2、零字节普通文件没有字段 2 均应按 size=0 解析；同时验证有 Chunk 的条目在 size 缺失时仍被 range 检查拒绝。
+
+### 测试覆盖核对
+
+- testManifestDirectoryEntries() 手工构造 SteamDepotManifestFile 模型，并测试目录与普通文件写入；它没有从 Protobuf wire fixture 解析一个省略 field 2 的目录记录。
+- testValidManifestAndUnknownFields() 的两个 FileMapping 都显式添加 fieldVarint(2, 4)；没有空文件 / 目录映射省略 size 字段的 Protobuf 测试。
+- 已有 chunk 校验和文件写入保护没有发现新的重复 Chunk ID 覆盖问题；跨文件冲突元数据测试可以补充，但不将现有 staging 时的长度 / checksum 拒绝误报为静默数据损坏。
+- 本批只进行了 Swift 源码、Smoke Test 和上游 Protobuf schema / SteamKit 参考实现静态核对，没有运行 CI、模拟器或 iPad 实机测试；没有观察到实际 Steam Manifest 因省略 size 而解析失败。
+
+### 本批结论
+
+- 新增 1 项条件性 P3：Manifest parser 将 optional FileMapping.size 当作必须显式出现，可能拒绝省略零值的空文件 / 目录映射。
+- 未发现重复普通文件路径会静默覆盖、也未发现跨文件共享 Chunk ID 会在当前 staging 流程下静默写出不一致内容。
+- 第三十二批 CDN 2xx 内容校验回退、第三十五批 uniqueChunks.count 重复重建、第三十六批 compressedLength 校验以及第十九 / 三十五 / 三十七批 Protobuf 数量预算问题仍按既有条目跟踪，不重复计数。
+- 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
