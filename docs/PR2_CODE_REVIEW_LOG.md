@@ -1778,3 +1778,33 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 未发现重复普通文件路径会静默覆盖、也未发现跨文件共享 Chunk ID 会在当前 staging 流程下静默写出不一致内容。
 - 第三十二批 CDN 2xx 内容校验回退、第三十五批 uniqueChunks.count 重复重建、第三十六批 compressedLength 校验以及第十九 / 三十五 / 三十七批 Protobuf 数量预算问题仍按既有条目跟踪，不重复计数。
 - 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
+
+
+## 2026-12-25 续审批次（三十九）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：6a94f5ff44c771c15b0e7bcff7eb9e09ddc9caed；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 仍为 Draft / Open / Unmerged，分支 HEAD 与 PR HEAD 一致。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 39 个提交、落后 0 个提交；差异仍只有本审查日志，未见应用源码、测试或工作流差异。
+- 本轮只读检查 Steam Manifest 文件名加密 / 解密、解密后路径规范化与安全校验、文件名 SHA 字段（sha_filename）的用途及相关测试。仅在本日志追加审查记录。
+
+### 文件名解密与路径处理
+
+- SteamDepotManifest.decryptingFilenames() 对每个文件的 filename 执行解密；若 linktarget 非空，也执行相同解密。活动调用指向文件顶层的 SteamDepotFilenameCryptor。它要求 32-byte depot key，限制加密和明文长度；去除 Base64 中的空白后执行标准 Base64 解码，验证 AES block framing，再由首个 16-byte 区块解出 IV，并用 AES-256-CBC / PKCS#7 解密后续区块。明文必须是非空 UTF-8，且不能含内嵌 NUL。
+- 该解密结构与 SteamKit 的 DepotManifest.DecryptFilenames / TryDecryptName 实现一致：Base64 解码、首块 AES-ECB 解出 IV、剩余数据 AES-CBC + PKCS#7。SteamKit 对结尾 NUL 只删除一个；项目顶层实现会删除所有连续尾部零字节。当前没有真实 Manifest 样本证明 Steam 会提供多个尾部 NUL，也没有发现该差异能绕过路径安全校验或覆盖既有文件；本轮将它记为实现差异，不定为缺陷。参考：https://github.com/SteamRE/SteamKit/blob/master/SteamKit2/SteamKit2/Types/DepotManifest.cs 。
+- 解密后的文件路径先统一将反斜杠转换为斜杠，再调用 safeRelativePath()。该函数拒绝空路径、绝对路径、控制字符、空路径分量、"." / ".." 分量及首个分量中的冒号；文件写入器还会再次调用 safeRelativePath()。当前写入流程拒绝 symbolic-link 条目，不跟随解密后的 linktarget 创建链接。
+- 源文件中另有一个嵌套在 SteamDepotChunkProcessor 内、同名但行为略有区别的 SteamDepotFilenameCryptor。当前 decryptingFilenames() 使用的是顶层类型；未发现下载调用引用该嵌套类型。它属于冗余实现 / 可维护性清理项，不构成本轮可确认的运行缺陷。
+
+### sha_filename 字段语义
+
+- Steam 官方 ContentManifestPayload.FileMapping 将字段 4 sha_filename 定义为 optional bytes；字段 5 sha_content 也是 optional bytes。当前 parser 读取字段 5 作为 contentSHA1 并在文件内容组装时验证 SHA-1；字段 4 未单独解析，落入未知字段 skip 分支。Schema：https://github.com/SteamTracking/Protobufs/blob/master/steam/content_manifest.proto 。
+- SteamKit 将 sha_filename 存入 FileData.FileNameHash，并在明文文件名序列化时按反斜杠分隔符及小写文件名计算 SHA-1；其 ParseProtobufManifestPayload() 直接把字段赋给 FileNameHash，没有在解析 / 解密流程中强制重新计算并比较该值。参考：https://github.com/SteamRE/SteamKit/blob/master/SteamKit2/SteamKit2/Types/DepotManifest.cs 。
+- 因而，sha_filename 是文件名 SHA-1 元数据，但当前找到的协议 schema 与 SteamKit 参考路径不足以证明下载器必须用它验证解密后的路径。该字段为 optional，且项目下载 / 写入不依赖 FileNameHash；不能仅因当前忽略字段 4 就认定存在文件名完整性漏洞。本轮不将其登记为缺陷。
+- 字段 5 sha_content 的用途与字段 4 不同：项目将其作为文件内容 SHA-1，在组装文件时校验；本轮未发现该验证路径出现新的绕过。
+
+### 测试覆盖与本批结论
+
+- testEncryptedManifestFilenameDecryption() 覆盖已知加密路径解密、带 key / 不带 key 的处理以及明显非法 Base64；没有专门覆盖加密 linktarget、多重尾部 NUL 或 sha_filename 与明文路径不匹配的 fixture。
+- 结合实际调用路径、safeRelativePath()、写入器的二次路径检查及 SteamKit 对照，本轮没有发现新增且可确认的 P1 / P2 / P3 功能或安全缺陷。sha_filename 不校验不作为缺陷；尾部零字节处理差异和未使用的嵌套重复 helper 保留为非阻断清理观察。
+- 本批只进行了 Swift 源码、现有测试和上游 schema / SteamKit 参考实现的静态核对，没有运行 CI、模拟器或 iPad 实机测试，也没有取得新的 Steam CDN Manifest 实样。
+- 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
