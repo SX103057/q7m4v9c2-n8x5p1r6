@@ -2155,3 +2155,34 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 已静态检查 ContentView 队列 worker / activeTransferTask、SteamAnonymousDownloadTaskHandler.execute()、DownloadTaskExecutor、SteamWorkshopClient.fetchDetails()、SteamCMAnonymousClient 的 PICS deadline / 标准 CM service method / Depot Key / AuthToken 路径、SteamContentDirectoryClient 的 directory / boundedResponse / Manifest / Chunk / downloadAndSaveDepot，以及 SteamDepotManifest 的 Chunk 循环和文件写入取消检查。
 - 本批没有运行 CI、模拟器或 iPad 实机测试；没有注入跨阶段 deadline 耗尽、CM 节点轮换、CDN slow-trickle、多个 Chunk 累计预算或文件发布阶段超时故障。结论仅限源码调用链静态追踪。
 - 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
+
+
+
+## 2026-12-25 续审批次（五十二）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：5cbd8b9d4f06ad90c611e0931eea0bdd67cf34c3；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged，分支 HEAD 与 PR HEAD 一致。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 52 个提交、落后 0 个提交；当前差异仅为审查日志。
+- 本轮检查既有任务级 deadline 缺口与取消处理、任务状态持久化、队列后续任务行为，以及 Direct Download / SteamPipe 两条路径在任务中止后的临时文件和输出目录清理。仅追加本日志。
+
+### 对既有 P2 的状态语义与清理要求补充（不重复登记）
+
+#### P2 — 整项下载缺少统一绝对 deadline：自动超时必须与用户主动取消区分
+
+- ContentView.executeQueuedTask() 的 catch 当前将 Task.isCancelled、CancellationError 和 URLError.cancelled 统一判定为 wasCancelled，并将 DownloadTaskRecord 状态写为 .cancelled；其他错误（包括普通 URLSession 空闲超时 URLError.timedOut）则写为 .failed，并保留 error.localizedDescription。当前代码没有自动任务 deadline，因此此处是未来接入 deadline 时必须满足的状态语义，不是当前已有的自动超时错误分类问题。
+- 这意味着未来若 deadline watchdog 只是调用 activeTransferTask.cancel()，任务会满足 Task.isCancelled；若 watchdog 只调用底层 URLSessionTask.cancel()，下载委托通常会向 continuation 返回 URLError.cancelled。两种简单实现都会沿当前分支显示“已取消”，而不是“下载失败 / 已超时”，把系统自动终止伪装成用户主动点击取消，也会丢失超时原因。
+- 建议将超时作为独立、可识别的终止原因传递，例如抛出 DownloadDeadlineExceeded 这类明确错误，或在任务上下文中保留 cancellation reason。超时应持久化为失败状态（或将来新增明确的 timeout 状态），并保存可读的超时错误；用户点击取消仍维持 .cancelled。若 watchdog 需要取消底层请求，应先记录 deadline 已触发，再确保底层 URLError.cancelled 不覆盖这一原因。不要只依赖 Task.isCancelled / URLError.cancelled 来推断取消发起者。
+- DownloadTaskStore 当前允许 running → completed / failed / cancelled / interrupted；failed 与 cancelled 都可重新排队，重试时 attempt 加一并获得新的 queueOrder。状态区分可以沿用现有模型：自动 deadline 标 failed，记录具体 timeout 错误，队列在当前 transfer 结束后继续处理下一条 queued 任务；用户主动取消标 cancelled。无需为了该 P2 单独增加另一条重复问题。
+- 队列层由 drainDownloadQueue() 创建并持有 activeTransferTask，await transfer.value 后重置当前进度，再回到 while 循环读取下一条任务。界面取消按钮只取消 activeTransferTask，并未取消队列 worker 本身。因此当前用户取消后后续任务继续执行的行为与产品提示一致；自动 deadline 结束当前 transfer 后也可继续队列，但不应把 deadline 误报成用户取消。
+- Direct Download 的清理链已存在：DownloadProgressDelegate.didCompleteWithError() 在传输错误时删除 staging .part 文件；成功时才把 staging 文件 move 到目标路径。DownloadManager.download() 在 await 后再次检查 Task cancellation；若任务在文件刚提交后已被取消，会删除刚提交的 destination 文件并重新抛出。DownloadTaskExecutor 在 Direct Download 抛错时只尝试移除该任务专属、且仍为空的输出目录。
+- SteamPipe 清理链也已存在：persistDepotPayload() 通过 defer 删除本次任务专属的临时 Chunk 目录；SteamDepotFileWriter.writeAllEntries() 先将文件写入 staging，提交阶段若抛错会尝试逆序删除已发布文件、尝试删除本次创建的目录并移除 staging；外层 handler 随后只移除仍为空的任务输出目录。该设计避免递归删除用户文件，清理失败不会被强制扩大为目录递归删除。
+- 上述回滚与目录删除使用 try? / best-effort 清理；静态代码证明的是清理动作会被尝试，而不是在磁盘 I/O 错误、权限变化或进程被系统强制终止时能保证物理清理完成。既有多文件发布不具备崩溃原子性的问题仍按此前记录处理，本轮不重复登记。
+
+### 结论、测试与执行边界
+
+- 本轮没有发现可独立于“统一绝对 deadline”P2 的新增缺陷。关键修复验收条件应包括：用户取消仍写 .cancelled；自动 deadline 写 .failed / 明确超时原因；二者都会停止当前网络与文件阶段、执行各自回滚清理，并且队列 worker 能继续处理后续 queued 项。
+- 建议补充 mock / 单元测试：分别模拟 activeTransferTask 用户取消、deadline watchdog 取消 Task、deadline watchdog 取消底层 URLSessionTask；断言状态、错误消息、队列下一项执行和临时文件清理。另覆盖 Direct Download 在 staging、刚 move 到 destination 两个时点触发 deadline，以及 SteamPipe 在 Chunk 下载、逐文件 staging、部分文件已发布后触发 deadline。
+- 已静态检查 ContentView 的取消入口、drainDownloadQueue() / executeQueuedTask() 状态分支、DownloadTaskStore 状态转换、DownloadTaskExecutor 的两类输出目录清理、DownloadManager.DownloadProgressDelegate 的 staging / commit / cancellation 路径、SteamContentDirectoryClient 的 Chunk 临时目录 defer，以及 SteamDepotFileWriter 的 staging / rollback 路径。
+- 本批没有运行 CI、模拟器或 iPad 实机测试；没有执行取消 / deadline 故障注入，也没有实际生成临时文件来验证删除结果。结论仅限源码静态追踪，不声称完成运行时验证。
+- 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
