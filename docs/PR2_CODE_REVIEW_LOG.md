@@ -2002,3 +2002,32 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 已静态检查 PICS requested-AppID 过滤、AppInfo `workshopdepot` 解析和异常 KeyValues 拒绝、三种 Steam CM 请求 protobuf 字段顺序、CDN manifest URL 参数、SteamPipe 调用方参数，以及落盘前 Manifest depotID / manifestID 的最终比较；对照对应 parser / request builder smoke fixtures 与既有日志。
 - 本批没有运行 CI、模拟器或 iPad 实机测试；没有真实 Steam 服务器授权探测、跨 AppID / DepotID 组合的在线测试或故障注入。结论仅限源码与协议 schema 静态核对。
 - 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
+
+
+## 2026-12-25 续审批次（四十七）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：4cbe70f313bc04358d891645032b638df8e0bdde；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged，分支 HEAD 与 PR HEAD 一致。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 47 个提交、落后 0 个提交；当前差异仅为审查日志。
+- 本轮只读检查 SteamPipe 在 Manifest / Chunk CDN 收到 HTTP 401/403 后请求 Steam CM CDN AuthToken 的调用链，重点确认 GetCDNAuthToken 的明确 AccessDenied 是否会被继续 CDN host fallback 吞并。只追加本日志。
+
+### 新增发现
+
+#### P3 — GetCDNAuthToken 收到 EResult.AccessDenied（15）后，Manifest / Chunk 下载仍继续尝试其他 CDN 主机
+
+- `downloadManifestPayload()` 与 `downloadChunkPayload()` 在 HTTPS CDN 返回 HTTP 401/403 后，会调用传入的 `cdnAuthTokenProvider(server.cdnAuthHostName)`。SteamPipe 下载闭包进一步调用 `cmClient.requestCDNAuthToken(appID:depotID:hostName:)`，请求仍使用当前下载的 consumer AppID、DepotID，以及当前 CDN 主机对应的 hostName。
+- `requestCDNAuthToken()` 通过标准 `performServiceMethod()` 调用 `ContentServerDirectory.GetCDNAuthToken#1`。CM 收到非成功响应时会抛出 `.serviceMethodRejected(methodName, resultCode, message)`；标准 CM 候选循环会把 `.serviceMethodRejected` 直接抛出，不会把该明确服务响应当作 CM 传输失败继续换 CM。因此，若响应是 EResult.AccessDenied（15），明确拒绝已经从 CM 层正确传出。
+- 问题发生在外层 CDN 下载循环：Manifest 和 Chunk 的 AuthToken provider 调用都被宽泛 `catch` 捕获，只保存为 `lastAuthProviderError`，随后继续遍历其余 CDN 候选主机。若后续主机在不带 AuthToken 的初始请求中返回 2xx，当前方法会直接返回数据；若全部主机失败，最终也只会把原错误包装成 `SteamContentDirectoryError.requestFailed("CDN auth token could not be obtained: ...")`，而不是保留可识别的 Steam 授权拒绝类型。
+- 这与 Manifest Request Code 阶段的处理不同：`downloadAndSaveDepot()` 会检查 `blocksUnauthenticatedManifestFallback`，并让明确 CM service rejection 终止，不进入无 request-code 的 CDN fallback。AuthToken 阶段没有相应的错误分类检查；Manifest 请求仍使用已获准的 request code，Chunk 请求则在收到 401/403 后按 CDN host 逐个申请 token。
+- `GetCDNAuthToken` 请求本身包含 hostName，因此 AccessDenied 是否对整个 Depot / 会话全局有效，还是只针对该主机，不能仅凭当前静态代码确定。本轮没有捕获到真实 Steam EResult 15 响应，也没有证明换 host 后一定会成功。因此该发现定为条件性 P3：至少当前实现没有让明确的 AuthToken 拒绝立即终止；在拒绝应按下载授权边界处理的情况下，后续 CDN 主机探测可能使同一下载继续并取得内容。
+- 当前 `SteamCMProtocolError.isManifestAccessDenied` 只识别 `GetManifestRequestCode#1` 的 EResult 15；错误文案也只对该方法特殊处理。现有 `testManifestAccessDeniedMessage()` 覆盖 Manifest Request Code 的拒绝分类，但 `Tests/ManifestParserSmokeTests.swift` 没有确定性 mock 测试实际驱动 `downloadManifestPayload()` / `downloadChunkPayload()`，验证 AuthToken provider 抛出 `GetCDNAuthToken#1` EResult 15 后是否停止访问后续 CDN 主机。
+- 建议：增加独立的 `isCDNAuthTokenAccessDenied` 或等价 typed error；Manifest 与 Chunk 的 provider catch 应先识别该明确拒绝并立即向上抛出，不能继续试其他 CDN host，也不能降级为普通网络失败。补充 mock 测试：首个 CDN 返回 401/403、AuthToken CM 响应 EResult 15，断言后续 CDN host 不再被请求且最终错误保留授权拒绝类型；分别覆盖 Manifest 和 Chunk。
+- 本发现与 Round 43 的 EResult.TryAnotherCM（48）不同：Round 43 检查的是 CM 服务端要求尝试其他 CM 时的节点切换；本轮检查的是 EResult.AccessDenied（15）从 AuthToken provider 返回后，外层 CDN host 循环未停止。两者不重复。
+
+### 其他复核与执行边界
+
+- 未发现通过生成或伪造 request code / token 的路径；本轮观察到的是授权 Token 请求明确失败后仍会继续探测其他 CDN 主机。不能据此断言 Steam 一定会对另一主机授予授权。
+- 已静态检查 `SteamContentDirectoryClient.swift` 的 Manifest / Chunk 401/403 分支、AuthToken provider 的捕获与最终错误归类，`SteamCMAnonymousClient.swift` 的 GetCDNAuthToken 与 CM 候选循环，以及现有 Smoke Test 对应覆盖范围。
+- 本批没有运行 CI、模拟器或 iPad 实机测试；没有真实 Steam EResult 15 注入、CDN 多主机故障注入或在线授权验证。结论仅限源码静态路径，不声称实测发生了跨主机授权成功。
+- 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
