@@ -1927,3 +1927,24 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - downloadAndSaveDepot() 后续把 Depot Key 请求的非取消错误降级为 depotKey = nil 的既有错误保留问题，早期 P2 已登记；本批不重复登记该宽泛 catch，只记录其底层 Key 请求若收到 48 也未尝试下一 CM。
 - 本批仅进行了 Swift 源码、Protobuf schema、现有测试与 Valve EResult 文档的静态对照，没有运行 CI、模拟器或 iPad 实机测试，也没有进行真实 Steam CM EResult 48 注入测试。
 - 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
+## 2026-12-25 续审批次（四十四）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：d012bf8004f76ca7e54eb1ad26314ffc6cc89dac；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged，分支 HEAD 与 PR HEAD 一致。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 44 个提交、落后 0 个提交；当前差异仅为审查日志。
+- 本轮只读复核 SteamWorkshopClient.fetchDetails() 的 CM 详情结果分类与 Steam Web API fallback；并追查 PublishedFileDetails.consumer_appid 在详情解析到 SteamPipe 下载执行器之间的含义与使用。只允许追加本日志。
+
+### 复核结论
+
+- `fetchDetails()` 的 CM 路径要求响应 PublishedFileID 与请求一致、result=1、visibility=0、banned 不为 true，并要求至少存在有效 fileURL 或可组合的 hcontentFile + consumerAppID。CM 返回 itemUnavailable、非公开 / banned 状态（以 malformedProtobuf 表示）、缺失必要字段或其他协议 / 网络错误时，均会进入 Web API fallback；取消异常单独抛出，Task 已取消时也不会继续 fallback。
+- Web API fallback 自己再次检查 result==1、visibility==0、banned==0，才构造详情对象。因此，仅从 CM 失败后会请求 Web API，不能推出绕过了 Steam 的公开性检查；API fallback 必须自行给出符合公开条件的响应。CM 与 API 结果不一致时，现有代码确实由后一个 API 响应决定是否继续，但本轮没有证据证明 Steam 两个端点之间存在可利用的状态不一致，也没有观察到实际私有条目因此被接受。
+- CM 的 visibility 是 optional 字段；当前实现缺失时按信息不完整处理并走 API fallback，而不是把缺失值默认当作公开。API fallback 对 visibility / banned 采取明确检查。本轮未发现缺失 visibility 会直接绕过公开性校验的新路径。
+- Steam 官方 ISteamRemoteStorage 文档对 PublishedFileDetails 中的 m_nConsumerAppID 给出的定义是“将消费该内容的 App ID”。因此 SteamPipe handler 使用返回的 consumerAppID 查询 AppInfo / Workshop depot，并据此发起下载，本身符合该字段语义；consumerAppID 与用户进入 Workshop 浏览时使用的 AppID 不同，单凭这一差异不足以认定跨应用串线。参考：https://partner.steamgames.com/doc/api/ISteamRemoteStorage?l=english ，RemoteStorageGetPublishedFileDetailsResult_t 字段说明。项目执行器还记录 appIDMatchesConsumer 诊断信息，但该布尔值不是拒绝条件。
+- 本轮没有发现可独立确认的新错误分类缺陷。既有 Round 5 P3（Web API fallback 未核验响应 publishedfileid 与请求 ID 一致）仍然存在；这是 fallback 响应身份绑定问题，本轮不重复登记。CM details parser 对重复 PublishedFileID 的处理、consumer_appid 超范围 UInt32 截断，以及其他历史字段边界仍按既有条目跟踪。
+
+### 测试与执行边界
+
+- 已静态检查 fetchDetails() CM 与 API 两条分支、SteamCMPublishedFileDetailsParser、SteamCM GetDetails 请求使用的 PublishedFileID，以及 SteamAnonymousDownloadTaskHandler 中 consumerAppID 的下游用途；并对照 Steam 官方 API 字段说明和既有审查日志。
+- 本批没有运行 CI、模拟器或 iPad 实机测试；没有注入 CM / Web API 不一致响应，也没有真实私有条目的交叉端点测试。结论仅限静态路径与协议字段语义，不声称实测过服务端状态不一致。
+- 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
