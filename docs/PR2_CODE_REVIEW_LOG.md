@@ -1899,3 +1899,31 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 
 - 本轮新增缺陷：0 项。
 - 仅追加本审查记录；未修改应用源码、测试、工作流、main、PR 状态、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
+
+## 2026-12-25 续审批次（四十三）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：29f9753f5e5088569a3fcb10171d3be72dd9931b；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged，分支 HEAD 与 PR HEAD 一致。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 43 个提交、落后 0 个提交；当前差异仅为审查日志。
+- 本轮只读检查 Steam CM 的服务请求 EResult 传播：Manifest Request Code、CDN AuthToken、Depot Decryption Key，以及使用缓存测量 CM endpoint 的 Workshop metadata fast path。重点核对 EResult.TryAnotherCM（48）是否触发候选节点切换；不把明确 AccessDenied 当作可重试错误。仅追加本日志。
+
+### 新增发现
+
+#### P3 — Steam 内容服务请求收到 EResult.TryAnotherCM（48）时，多个 CM 入口仍把它作为终止错误
+
+- Valve 官方 EResult 文档将 k_EResultTryAnotherCM 定义为 48，含义为当前 CM 无法为该请求提供服务，客户端应尝试另一个 CM。参考：https://partner.steamgames.com/doc/api/steam_api?l=english#EResult 。本问题只针对 48，不将 AccessDenied（15）或其他服务级错误泛化为可重试。
+- 通用 CM 服务响应接收器 receiveServiceResponse() 在响应头的 resultCode 非 1 时统一抛出 .serviceMethodRejected(methodName, resultCode, message)。requestManifestRequestCode() 与 requestCDNAuthToken() 都通过标准 performServiceMethod() 调用该接收器；标准候选循环在 .serviceMethodRejected 分支直接抛错，不区分结果码 48，因此当前节点返回 TryAnotherCM 后不会试下一个 CM。Manifest Request Code 的上层下载流程随后只可能尝试现有无 request-code 的 CDN fallback；CDN AuthToken 路径则将该错误直接交回 Chunk 请求流程。
+- Depot Key 使用独立的 ClientGetDepotDecryptionKey 响应格式。官方 Protobuf schema 将 CMsgClientGetDepotDecryptionKeyResponse.eresult 定义为 optional int32 field 1（default 2）；当前 requestDepotDecryptionKey() 把任何非 1 的值都转换为 .depotKeyRejected(result)，并在候选循环的 .depotKeyRejected 分支直接抛出。因此若某个 CM 返回 EResult 48，即使目录中还有其他候选，也不会尝试下一节点。Schema：https://github.com/SteamTracking/Protobufs/blob/b0fca8fcaa149fefd36969c0437227f67edb00ad/steam/steammessages_clientserver_2.proto#L112-L121；项目代码位于 SteamCMAnonymousClient.swift 的 requestDepotDecryptionKey() 与 catch 分支。
+- 另一个受影响入口是 performWorkshopMetadataServiceMethod() 的缓存 endpoint 快速路径。对尚在有效期内的 measured endpoint（最大年龄 180 秒），若服务响应为 .serviceMethodRejected，当前代码将错误直接向上抛出，而不是清除该 affinity 并回到目录候选竞争流程。该路径被 PublishedFile.QueryFiles#1 与 PublishedFile.GetDetails#1 使用；冷启动候选竞争路径本身会把单个候选错误收集为失败并等待其他候选，因此本问题限定于缓存 endpoint 快速路径。
+- 影响是条件性的：只有某个 CM 对上述请求实际返回 EResult 48 时才触发；当前会让本来应尝试其他 CM 的操作提前失败。对于缓存 endpoint 路径，失败还不会清除 affinity，因此在其原有 180 秒有效期内，后续 Workshop metadata 请求可能继续命中同一端点并重复失败。当前没有取得 Steam 真实返回上述接口 EResult 48 的样本，不声称线上已发生。
+- 该问题与 Round 24 的 PICS ProductInfo service response 错误分类、Round 28 的 LogOnResponse 错误分类发生在不同请求阶段；本批新增的是 Manifest Request Code、CDN AuthToken、Depot Key 与已缓存 metadata endpoint 的服务响应入口。Round 19 / 33 记录的 CM directory unavailable / Depot Key directory fallback 问题发生在获取候选目录阶段，不等同于已连接候选端点返回 EResult 48。
+- 现有 testManifestAccessDeniedMessage() 只验证 Manifest Request Code 的 EResult 15 分类和文案；testSteamDepotKeyRequestPacket() 只验证出站请求包字段。没有发现对 requestManifestRequestCode()、requestCDNAuthToken() 或 requestDepotDecryptionKey() 的入站 EResult 48 响应以及跨候选切换做确定性 mock-CM 回归覆盖；也没有覆盖缓存 endpoint 收到 48 后清除 affinity 并重新选节点的测试。
+- 建议：将 EResult 48 从通用 .serviceMethodRejected / .depotKeyRejected 中识别为当前 endpoint 的可切换失败，在既有候选数量和请求 deadline 内尝试下一个 CM；缓存 endpoint 返回 48 时清除匹配 affinity 并走候选选择。AccessDenied（15）及其他明确授权拒绝必须继续终止，不得靠换节点规避 Steam 授权。增加 mock-CM 测试：首节点返回 48、下一节点成功；首节点返回 15 时不得请求下一节点；缓存 endpoint 返回 48 后应清除 affinity 并重新竞争。
+
+### 未发现问题 / 既有项目边界
+
+- 本轮没有将 EResult.ServiceUnavailable（20）扩展为新的发现；它与 48 的协议含义不同，本批只登记语义明确要求尝试其他 CM 的 48。
+- downloadAndSaveDepot() 后续把 Depot Key 请求的非取消错误降级为 depotKey = nil 的既有错误保留问题，早期 P2 已登记；本批不重复登记该宽泛 catch，只记录其底层 Key 请求若收到 48 也未尝试下一 CM。
+- 本批仅进行了 Swift 源码、Protobuf schema、现有测试与 Valve EResult 文档的静态对照，没有运行 CI、模拟器或 iPad 实机测试，也没有进行真实 Steam CM EResult 48 注入测试。
+- 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
