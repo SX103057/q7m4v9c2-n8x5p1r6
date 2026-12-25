@@ -1948,3 +1948,33 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 已静态检查 fetchDetails() CM 与 API 两条分支、SteamCMPublishedFileDetailsParser、SteamCM GetDetails 请求使用的 PublishedFileID，以及 SteamAnonymousDownloadTaskHandler 中 consumerAppID 的下游用途；并对照 Steam 官方 API 字段说明和既有审查日志。
 - 本批没有运行 CI、模拟器或 iPad 实机测试；没有注入 CM / Web API 不一致响应，也没有真实私有条目的交叉端点测试。结论仅限静态路径与协议字段语义，不声称实测过服务端状态不一致。
 - 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
+## 2026-12-25 续审批次（四十五）
+
+### 审查基线与范围
+
+- PR #2 HEAD（写入前）：338358140b2ada2556d62d43f3e16a6a791a57f5；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。写入前 PR 为 Draft / Open / Unmerged，分支 HEAD 与 PR HEAD 一致。
+- 对照最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 45 个提交、落后 0 个提交；当前差异仅为审查日志。
+- 本轮只读复核 Workshop 详情中的 appID / consumerAppID、作者快照、游戏分支兼容数据、版本候选、持久化下载任务以及 SteamPipe 执行时的 depot / manifest 身份验证。
+
+### 新增发现
+
+#### P3 — Steam Workshop 作者快照查询使用浏览 AppID，而分支范围按 consumerAppID 解析，应用上下文不一致
+
+- `ContentView.resolveSteamWorkshopVersions(for:)` 同时取得 `appID = UInt32(item.appID)` 与 `consumerAppID = item.consumerAppID`。随后 `requestWorkshopAuthorSnapshots(appID:publishedFileID:)` 使用 `appID` 请求 PublishedFile.GetItemInfo；但 `requestWorkshopDepotMetadata(appID:)` 使用 `consumerAppID` 读取该游戏的分支列表。两组数据最终被同时传给 `SteamWorkshopManifestResolver.resolve(itemInfo:changeHistory:appBranches:currentManifestID:)`，由同一个 resolver 比较作者快照的 game_branch_min/max 与分支记录名称。
+- Steam 官方 ISteamUGC 文档将 nConsumerAppId 定义为“将使用该 Workshop item 的 App ID”；官方 Workshop Item Versioning 文档说明，作者快照兼容范围对应游戏自己的 Steam beta branches。因此用于解释这些 game_branch_min/max 的分支列表，必须与该 item 的 consumer app 上下文一致。参考：https://partner.steamgames.com/doc/api/ISteamUGC?language=english （CreateItem / StartItemUpdate 的 nConsumerAppId 说明）；https://partner.steamgames.com/doc/features/workshop/itemversioning （版本兼容范围对应游戏 beta branches）。
+- 同一仓库的实时 STS2 版本诊断流程 `runLiveSTS2Workshop...` 在读取 PublishedFileDetails 的 consumer_app_id 后，调用 `requestWorkshopAuthorSnapshots(appID: consumerAppID, ...)`，随后也用同一 consumerAppID 查询 AppInfo / beta branches。正式 UI 的 resolver 路径却传入 `item.appID`，与该诊断流程不一致。
+- 当 `item.appID != item.consumerAppID` 时，当前正式流程会把请求上下文为浏览 AppID 的作者快照，与消费应用的分支列表混合解析。若 GetItemInfo 的 appid 上下文影响返回的游戏版本信息，可能造成作者快照范围被错误匹配到另一款应用的分支，进而错误地显示或过滤版本候选。若两个 ID 相同（现有 STS2 fixtures 的情形），此问题不触发。当前没有真实跨 AppID 样本证明 Steam 服务端对该接口实际返回何种差异，因此保留条件性 P3，不声称已观察到错误候选。
+- Smoke Test `testSteamCMPublishedFileVersionProtocol()` 构造单一 AppID=2868840 的请求，并用同一组游戏分支验证 resolver；未覆盖 browse/request AppID 与 consumerAppID 不同的案例。实时诊断代码使用 consumerAppID，不能替代对正式 UI resolver 调用参数的回归测试。
+- 建议：正式版本解析应以 `consumerAppID` 作为作者快照请求 AppID，并确保作者快照与 AppInfo branch list 在同一个 consumer-app 上下文中解析；若 item 缺少可信 consumerAppID，应明确降级到 change-history / current-manifest 路径，不要混用浏览 AppID 和消费应用分支。补充 `item.appID != consumerAppID` 的 mock fixture，断言 GetItemInfo 请求字段和 AppInfo 请求使用相同 consumerAppID，且候选版本只按该应用的分支匹配。
+
+### 其他身份绑定复核
+
+- 版本候选仍保留作者快照 / 保存历史中的 Workshop 内容 Manifest ID；resolver 注释明确区分 Mod 内容 Manifest ID 与游戏自身 Depot manifest。`game_branch_min/max` 作为兼容性上下文，不被转换成 Manifest ID。本轮没有发现将游戏 App Depot manifest 直接作为 Mod Manifest 的新路径。
+- 选择的 Steam branch 与 Manifest ID 会写入下载任务记录。执行器会重新查询同一 source / AppID / PublishedFileID 的详情，再使用最新 consumerAppID 解析 Workshop Depot；下载后的 Depot Manifest parser 还会要求响应中的 depotID 与 manifestID 同时匹配本次请求。该验证能阻止不匹配 depot / manifest 的 payload 被当成成功结果。本轮未登记关于这条执行校验的新缺陷；跨时间元数据变化可能导致请求失败的情况没有实测。
+- Round 5 的 Web API fallback PublishedFileID 校验、Round 19 / 33 AppID-as-depot fallback 等既有条目不重复登记。
+
+### 测试与执行边界
+
+- 已静态检查 ContentView 版本解析与任务入队、SteamCMAnonymousClient 作者快照请求、SteamWorkshopManifestResolver、DownloadTaskStore 任务验证、SteamAnonymousDownloadTaskHandler 执行、SteamAppInfoParser 的 Workshop Depot 映射，以及 SteamDepotManifest 的下载后身份校验。
+- 本批没有运行 CI、模拟器或 iPad 实机测试；没有 mock Steam CM 验证跨 AppID 的 GetItemInfo 返回差异，也没有声称在线上已观察到候选错配。
+- 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 继续保持 Draft / Open / Unmerged。
