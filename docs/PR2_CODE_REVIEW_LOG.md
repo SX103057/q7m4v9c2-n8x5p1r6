@@ -2495,3 +2495,32 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 本轮没有发现新的独立 P2 / P3。当前的共享去重、同源身份映射和多个计划读取同一任务状态符合设计；风险限于此前已登记的任务终态回收 / 历史状态同步问题。
 - 本轮为静态代码与测试断言审查；没有运行 CI、Smoke Tests、模拟器、iPad 实机或任务容量 / 历史删除故障注入。未声称已实机复现。
 - 本轮仅追加审查日志；未修改应用源码、测试、工作流、main、分支名、PR 状态、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
+## 2026-12-29 续审批次（六十三）
+
+### 审查基线与范围
+
+- 写入前 PR #2 / feature branch HEAD：4ab39fa3fe6b0dd80f9974d9f574de1d80774e78；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。PR head、branch ref、pull ref 一致，PR 为 Draft / Open / Unmerged。写入前审查日志 blob：0ec8b9378158fa905e0f9ca786227bbdf5dba57c。
+- 相对应用代码 CI 基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 63 个提交、落后 0 个提交；唯一差异文件仍为本审查日志。
+- 本轮审查 SteamPipe branch / Manifest 选择如何进入任务账本、版本选择 sheet 的生命周期、父任务与前置任务入队去重，以及任务列表 / 计划卡片是否使用版本字段识别任务。重点排查过期版本选择界面能否绕过活动任务检查，创建同一 Workshop 条目的不同 Manifest 任务。仅追加本日志。
+
+### 新增条件性 P3 — SteamPipe 版本选择 sheet 过期后仍可提交，可能为同一条目排入不同 Manifest 的第二条活动任务
+
+- itemCard() 打开版本解析入口时，会根据当时的 matchingTask 状态计算 hasActiveTask，并将其作为外层“选择版本并下载”按钮的 disabled 条件。这只能阻止按钮打开时已经存在 queued / running 任务的情形。
+- startWorkshopDepotDownload(_ item:) 会异步查询作者快照 / 保存历史和游戏分支元数据；请求完成后无条件把候选项放入 steamWorkshopVersionSelection。该异步查询期间没有重新核对相同 source + AppID + PublishedFileID 是否已经进入任务账本。
+- 版本选择 sheet 内的 ForEach(selection.resolution.candidates) 为每个 candidate 创建 Button；这些按钮没有根据当前 downloadTasks / hasActiveTask 更新 disabled 状态。点击后 startWorkshopDepotDownload(_:candidate:) 直接关闭 sheet 并调用 requestWorkshopDownload()。
+- requestWorkshopDownload() 只检查 prerequisiteCheckingKey 和 prerequisitePreparationKey 是否为 nil，以串行化前置检查 / 准备流程；它没有重新检查 prompt.parent 自身是否已经有 queued / running 任务。
+- enqueuePreparedDownload() 的去重条件对 SteamPipe 请求要求已有任务的 source、AppID、PublishedFileID、steamBranch 和 steamManifestID 全部匹配。不同 branch / Manifest 的同条目 queued / running 任务会被当成不同任务，允许再调用 enqueueDownloadTask() 创建新的 task UUID。该条件本身能区分版本，但没有阻止过期 picker 在原版本仍活动时提交另一版本。
+- 一条可达的竞态路径是：另一个父 Mod 的前置准备流程已先启动并正在异步查询；用户关闭原页面 / 打开一个同为其前置项的条目并开始 SteamPipe 版本解析；版本解析请求等待网络期间，先前的前置流程把该条目以默认 SteamPipe 元数据加入队列并结束 preparation key；随后旧版本选择 sheet 仍显示可选 candidate，用户点击不同 branch / Manifest。此时 requestWorkshopDownload() 的全局准备锁已释放，父条目自身未再核对活动任务，enqueuePreparedDownload() 因 Manifest 不同而再次入队。
+- DownloadTaskStore 没有对 source + AppID + PublishedFileID 建立“同一条目最多一个活动任务”的唯一约束；它只校验每条记录字段有效。队列 worker 本身是单实例串行消费，因此这里不是两个网络传输同时运行，而是同一 Workshop 条目出现一条 running 任务和一条不同版本的 queued 任务，之后会依次执行两次并分别预留输出目录。它可能重复消耗网络与本地空间，并留下两份版本输出。
+- 当两条任务都存在时，任务状态列表只显示标题、来源、attempt 和更新时间，不显示 Steam branch / Manifest ID，用户难以看出两条记录对应不同版本。WorkshopPrerequisiteDownloadPlanView.latestTask() 与 ContentView.latestTaskRecord() 只按 source + AppID + PublishedFileID 选择 updatedAt 最新记录，也不按 branch / Manifest ID 区分；因此计划中的同一前置行只显示其中一条任务状态，可能呈现“等待下载”，而计划的 activePlanTask 另显示正在下载该条目，无法在 UI 中清楚辨认两次版本任务。
+- 定级 P3（条件性）：要求另一个已启动的前置准备流程在版本解析网络等待期间入队同一个条目，并且用户随后继续点击仍打开的候选版本 sheet。普通情况下，外层 itemCard 的 hasActiveTask 会阻止用户开始新的版本选择；本轮没有证据表明每次下载都会重复，也没有实机复现。问题在于异步状态变化后候选 sheet 不重新校验，以及去重允许不同 Manifest 的第二条活动任务。
+- 建议：candidate 按钮触发前 / requestWorkshopDownload() 入队前重新读取任务账本，若相同 source + AppID + PublishedFileID 已有 queued / running 任务，应阻止第二次提交并提示用户等当前任务完成或先取消；如果产品有意允许同一条目多版本排队，则必须让任务列表和计划卡片按 branch + Manifest 展示独立状态，不要只用条目 ID 合并显示。
+
+### 版本字段持久化与既有问题排重
+
+- DownloadTaskRecord 对 SteamPipe 任务持久化 steamBranch 与 steamManifestID；SteamAnonymousDownloadTaskHandler.execute() 读取 record.steamManifestID（没有显式选择时回退 item.manifestID）和 record.steamBranch（没有显式选择时回退 public），并将选定值用于 Manifest 请求。retryDownloadTask() 调用 taskStore.transition()，状态转换不会覆盖这两个字段，因此单条任务重试会保留原 branch / Manifest。
+- testDownloadTaskStore 覆盖选定 public-beta branch 和 Manifest ID 的持久化，并验证 FIFO / retry 状态转换；但没有两个同一 PublishedFileID、不同 Manifest 的活动记录 fixture，也没有测试版本 picker 打开后条目被另一前置流程加入队列、随后旧 picker 再提交的竞态。当前工程没有 SwiftUI UI 自动化测试目标。
+- 不把这条问题与 Round 60 条件性 P3 合并：Round 60 是应用重启后所有依赖任务变为 interrupted，用户手动先重试父 Mod，导致父任务越过尚未重试的前置；本轮是版本选择 sheet 异步等待期间，另一个计划的自动入队使原 picker 变旧，随后显式候选按钮创建不同 Manifest 的第二条活动任务。触发入口、任务字段差异与 UI 状态错误表现均不同。
+- 不重复早期“Steam branch / Manifest 选择在单条任务重试时丢失”的检查：当前 task ledger 明确保留这两个字段，旧任务状态转换也不会重写它们。本轮新问题不是字段丢失，而是版本选择 action 过期后缺少同一条目活动任务再校验。
+- 本轮为静态代码路径和测试断言审查；未运行 CI、Smoke Tests、模拟器、iPad 实机或并发任务故障注入。没有声称已实机复现竞态。
+- 本轮仅追加审查日志；未修改应用源码、测试、工作流、main、分支名、PR 状态、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
