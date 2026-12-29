@@ -2310,3 +2310,31 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 现有 store 仍没有跨进程文件锁 / 事务协调；此防御性边界此前已有记录，本轮只确认当前主 actor 调用路径。历史刷新恢复后未同步协调 completed task / ZIP registry 的既有 P3 仍然存在，本轮不重复登记。
 - 本批为静态源代码和调用路径审查；没有运行 CI、模拟器、iPad 实机测试、并发压力测试或故障注入。没有实证结论声称覆盖多进程并发场景。
 - 本批仅追加审查日志；未修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
+## 2026-12-29 续审批次（五十七）
+
+### 审查基线与范围
+
+- 写入前 PR #2 / feature branch HEAD：4b80d5a814ac6f375f27b1c3bcf88b1647242939；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97；PR 为 Draft / Open / Unmerged，PR head、branch ref 与 pull ref 三者一致。GitHub 当前返回 mergeable=true。
+- 相对最后一次应用代码 CI 基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 57 个提交、落后 0 个提交；唯一差异是本审查日志。写入前日志 blob：2cb154e8a613d96a9ed9f4d7fdfd1a451ff10b67。
+- 本轮复查历史删除 journal 的持久化顺序、崩溃后重放、ContentView 刷新路径、completed task ledger 的协调，以及 ZIP export registry 与临时归档文件的清理。目标是确认此前 P3 是否已修复，以及是否存在不同根因的新缺陷。仅追加本日志。
+
+### 删除事务和恢复重放
+
+- DownloadHistoryStore.remove() 先读取并完成任何旧 journal，再将目标 entry ID 与 relativePaths 写入 pending-deletion journal；随后 finishPendingDeletion() 校验 journal entry ID 和 relativePaths 与当前索引一致，再逐条调用 existingFileURL() 检查 Documents 边界、真实目录/普通文件及 symlink，删除已存在文件并执行非递归空目录清理。
+- 删除阶段遇到文件已不存在时会跳过；这使“文件已删除、索引保存失败”后的 journal 重放具备幂等性。文件删除和目录清理完成后才保存过滤后的历史索引；只有索引原子保存成功后才清除 journal。若中途失败，journal 保留，下一次 load() 可继续执行。
+- 若 journal 对应 entry 已不在索引中，finishPendingDeletion() 会清除 journal 并返回当前 entries；若 entry 仍存在但相对路径不匹配，则拒绝执行。没有发现 journal 可将任意路径作为删除目标、重复删除导致异常，或在此路径新增的符号链接跟随问题。
+- ZIP 创建在 detached task 中执行；完成后回到主 actor，只有 downloadHistory 仍包含所属 entry ID 才会登记分享 URL，否则会尝试删除刚生成的 ZIP。正常删除成功路径会移除 registry 映射、尝试删除 ZIP，并调用 reconcileCompletedTasksWithHistory()。
+
+### 既有 P3 复核：仍未修复，不重复登记
+
+- 当前 ContentView 的 .refreshable 仍只调用 loadDownloadHistory()。该函数成功读取/恢复 historyStore journal 后，只更新 downloadHistory 并清除 historyLoadError；没有调用 reconcileCompletedTasksWithHistory()，也没有按当前有效 history ID 集合清理 exportedArchives。
+- 因此，若同一会话中的 deleteDownloadHistory() 在 journal 已写入且源文件已删除后，因历史索引保存或 journal 清除失败而抛错，界面会保留原内存历史和 ZIP registry。随后用户拉动历史列表刷新，historyStore.load() 可以完成 journal 重放并移除历史条目，但该刷新路径仍不会清理 completed task ledger 记录或已注册 ZIP。ZIP 文件可能继续留在 temporaryDirectory，占用临时空间且已失去历史行引用。
+- 应用启动路径会在 loadDownloadHistory() 后执行一次 task recovery / reconcile；上述问题针对的是同一 ContentView 生命周期中“删除失败 → 后续 refresh 恢复”的路径。ZIP registry 是 ContentView 的 @State，重启后不会恢复其映射；进程终止遗留临时 ZIP 的清理问题仍是此前独立登记的 orphan-export P3，不与本条混为一谈。
+- 该缺陷已在早期审查批次登记为条件性 P3，本轮确认当前源码仍未修复，不新增编号、不重复追加 issue。
+
+### 新问题筛查与测试边界
+
+- 未发现与既有刷新恢复 P3 不同根因的新增 P2 / P3。历史 Store 的 journal 顺序、缺失文件重放、路径校验和导出完成后的 history-ID 二次检查仍然有效；没有将正常删除成功路径误报为不安全删除。
+- testDownloadHistoryDeletionRecovery 覆盖 Store 层 journal 重放；testDownloadArchiveExportRegistry 与 testDownloadArchiveExporter 分别覆盖 registry 和 ZIP 结构 / 完整性。现有测试没有覆盖 ContentView 的“删除失败 → 刷新恢复 → completed task 与 ZIP registry 清理”跨组件流程，仍是已知测试缺口。
+- 本轮为静态源代码和调用路径复核，没有运行 CI、模拟器、iPad 实机测试、文件系统故障注入或 UI 自动化。没有把历史 CI 成功误称为本轮回归测试。
+- 本轮仅追加审查日志；不修改应用源码、测试、工作流、main、分支名、PR 状态、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
