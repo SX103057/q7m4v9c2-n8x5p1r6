@@ -21,6 +21,78 @@ class Handler(BaseHTTPRequestHandler):
             self._stream_fixture()
         elif self.path == "/slow.bin":
             self._stream_slow()
+        elif self.path in ["/exact-limit-known.bin", "/limit-plus-one-known.bin"]:
+            payload_size = 1024 if self.path == "/exact-limit-known.bin" else 1025
+            payload = b"E" * payload_size
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            self._write(payload)
+        elif self.path in ["/exact-limit-chunked.bin", "/limit-plus-one-chunked.bin"]:
+            payload_size = 1024 if self.path == "/exact-limit-chunked.bin" else 1025
+            payload = b"E" * payload_size
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            first = payload[:512]
+            second = payload[512:]
+            for part in (first, second):
+                try:
+                    self.wfile.write(f"{len(part):X}\r\n".encode("ascii"))
+                    self.wfile.write(part + b"\r\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+            try:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
+        elif self.path == "/oversized-known.bin":
+            payload = b"K" * 4096
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            self._write(payload)
+        elif self.path == "/oversized-chunked.bin":
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            for _ in range(4):
+                payload = b"C" * 1024
+                try:
+                    self.wfile.write(f"{len(payload):X}\r\n".encode("ascii"))
+                    self.wfile.write(payload + b"\r\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+            try:
+                self.wfile.write(b"0\r\n\r\n")
+                self.wfile.flush()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
+        elif self.path == "/partial.bin":
+            payload = b"P" * 512
+            self.send_response(206)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Range", "bytes 0-511/1024")
+            self.send_header("Content-Length", str(len(payload)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            self._write(payload)
         elif self.path == "/not-found.bin":
             payload = b"not found"
             self.send_response(404)
