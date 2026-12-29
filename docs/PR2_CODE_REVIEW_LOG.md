@@ -2524,3 +2524,31 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 不重复早期“Steam branch / Manifest 选择在单条任务重试时丢失”的检查：当前 task ledger 明确保留这两个字段，旧任务状态转换也不会重写它们。本轮新问题不是字段丢失，而是版本选择 action 过期后缺少同一条目活动任务再校验。
 - 本轮为静态代码路径和测试断言审查；未运行 CI、Smoke Tests、模拟器、iPad 实机或并发任务故障注入。没有声称已实机复现竞态。
 - 本轮仅追加审查日志；未修改应用源码、测试、工作流、main、分支名、PR 状态、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
+## 2026-12-29 续审批次（六十四）
+
+### 审查基线与范围
+
+- 写入前 PR #2 / feature branch HEAD：27d9c7a9222da65fbee5b87d2918244ad1327b5f；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。PR head、branch ref、pull ref 一致，PR 为 Draft / Open / Unmerged。写入前审查日志 blob：6735d84e90adda908cd15f1a3cf3dc48eb2038ae。
+- 相对应用代码 CI 基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 64 个提交、落后 0 个提交；唯一差异文件仍为本审查日志。
+- 本轮检查 SwiftUI Steam / Supply Station 详情 sheet、Steam 详情异步补全、SteamPipe 版本解析 sheet、AppID 切换清理、候选点击与异步任务生命周期；重点核对页面关闭或条目上下文变化后是否仍发布过期 UI 状态。仅追加本日志。
+
+### 详情与版本选择 sheet 生命周期复核
+
+- Steam 详情由 itemDetails 驱动 sheet。浏览结果行通过 lookupItem(appID:publishedFileID:preferredSummary:) 打开时，会立即将浏览摘要写入 itemDetails；详情查询成功分支在写入完整结果前核对当前 itemDetails 的 AppID + PublishedFileID，页面已关闭或已切换身份则丢弃结果。这条成功路径具备身份保护。
+- 但 lookupItem() 的 catch 分支没有做同样的身份核对：若用户先关闭浏览摘要详情 sheet，再遇到旧 fetchDetails 请求失败，catch 仍会写入 itemDetailLookupError 与全局 statusMessage。错误不会重新打开详情 sheet，但可能让已关闭请求的失败信息污染当前发现页状态，或留在下一次详情状态之前。该现象与成功分支的身份保护不对称，属于同一个“异步详情请求未统一绑定 sheet 生命周期”的根因；本轮不另立 P3。
+- 若 lookupItem() 以无 browseSummary 的手动 ID 开始，开始时会把 itemDetails 设为 nil；成功分支的 presentsBrowseSummaryImmediately 为 false，因此即使用户在响应前离开发现 Tab，成功响应仍会写入 itemDetails 并打开详情 sheet。这可能是手动查询“等待结果后再显示详情”的预期交互；本轮未发现其允许并行打开另一个 lookup，因为 lookupItem() 入口以 isLookingUp 防止重叠，AppID 与搜索字段也在 isLookingUp 时禁用。没有足够依据把这一点单独列为缺陷。
+- Supply Station 详情路径相对完整：lookupSupplyStationItem() 打开摘要后请求详情，成功和失败分支均在更新 supplyStationDetails / supplyStationDetailError 前重新核对当前 AppID + PublishedFileID；后续补充 Steam preview 的独立 Task 也再次核对当前详情身份。关闭旧详情或切换到另一条详情后，迟到的 descriptor / preview 结果会被丢弃。
+- 发现页 AppID 的 onChange 会清空 itemDetails 与 supplyStationDetails，但不清空 steamWorkshopVersionSelection，也不取消正在执行的 Steam 版本解析任务。AppID 输入在 isResolvingSteamWorkshopVersions 期间没有被禁用；因此用户可以在版本解析等待期间修改 AppID，详情上下文随之清空，而旧 resolver 仍可能在请求完成后把旧条目的候选写入 steamWorkshopVersionSelection。该路径与旧详情被关闭后候选 sheet 仍弹出的已登记问题属于同一根因：resolver Task 未被持有 / 取消，且发布候选结果前没有再次验证当前详情身份。此处补充 AppID 改变这一种触发方式，不另立 P3。
+- startWorkshopDepotDownload() 只在启动前检查 isResolvingSteamWorkshopVersions；resolveSteamWorkshopVersions() 在异步请求结束后无条件创建 SteamWorkshopVersionSelection，不核对当前 itemDetails 是否仍匹配原 item。旧版本选择 sheet P3 仍然在当前代码中存在，尚未修复；建议持有 resolver Task，在详情关闭 / AppID 切换时取消；结果写入前同时比较当前详情 AppID + PublishedFileID 与捕获的原条目 identity。
+- 版本选择 sheet 的每个候选按钮点击后同步调用 startWorkshopDepotDownload(_:candidate:)；该方法同步清空 steamWorkshopVersionSelection 并调用 requestWorkshopDownload()，后者会在创建 Task 前同步设置 prerequisiteCheckingKey。因此同一轮 UI 连续点候选的第二次回调会撞上已设置的全局检查锁并返回；本轮未发现仅由同一 sheet 快速双击导致两条候选请求都进入前置检查的独立路径。不同 Manifest 第二条活动任务的前置准备竞态已在 Round 63 作为独立 P3 记录，本轮不重复。
+- 其他浏览异步状态已有较一致的过期保护：Steam 与 Supply Station 搜索入口限制重叠请求；浏览预览结果应用前核对 source、AppID、page、query、sort；Supply Station 详情和二次预览应用前核对当前详情身份。本轮未发现这些路径新的跨页面结果覆盖。
+
+### 版本选择过期结果 P3 的状态与测试覆盖
+
+- 审查日志早期风险清单已登记 P3“版本解析完成后可能弹出已关闭条目的旧版本选择页”：启动未保存 / 未取消的异步任务，经多次网络 await 后直接写入 steamWorkshopVersionSelection，缺少当前详情身份和 sheet 生命周期确认。本轮确认该问题仍然存在，并补充 AppID onChange 清空详情但不取消 resolver 的触发方式；不重复新增编号。
+- 当前没有持有版本解析的 Task 句柄、没有在关闭 itemDetails / AppID onChange 时取消该请求，也没有在写入候选之前验证当前 itemDetails identity。resolver 的 isResolvingSteamWorkshopVersions 只是一个布尔显示 / 启动门闩，不是 task cancellation 或请求身份 token。
+- 本轮在 Tests/ManifestParserSmokeTests.swift 中没有找到 Steam 详情 sheet 关闭、AppID 切换、resolver 迟到结果、候选 sheet 重复呈现等 SwiftUI 生命周期测试；现有版本 resolver 测试只验证纯数据候选解析逻辑，不能覆盖 View 状态与 async Task 生命周期。当前工程没有 SwiftUI UI automation 目标。
+- 已知“过期版本选择结果可在关闭详情后弹出”与 Round 63“过期候选可在另一前置任务入队后提交不同 Manifest”相关但不相同：前者是 resolver 结果发布到错误 / 已关闭详情上下文；后者是候选 sheet 仍有效时，外部任务状态变化后点击旧候选，最终创建不同 Manifest 的重复活动任务。两项触发条件和修复检查点分别是 resolver 发布结果的身份 / lifecycle token 与候选最终入队前的任务活动身份检查，因此保留为独立既有风险。
+- 本轮没有发现新的独立 P2 / P3。详情请求 catch 分支缺少身份检查、AppID 切换未取消版本解析，都作为既有异步生命周期 P3 的补充证据；Supply Station 路径具有身份保护；候选 sheet 快速重复点击受同步 prerequisiteCheckingKey 门闩限制。
+- 本轮为静态源码与测试断言审查；没有运行 CI、Smoke Tests、模拟器、iPad 实机或 SwiftUI 自动化。未声称已复现页面关闭后的迟到结果。
+- 本轮仅追加审查日志；未修改应用源码、测试、工作流、main、分支名、PR 状态、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
