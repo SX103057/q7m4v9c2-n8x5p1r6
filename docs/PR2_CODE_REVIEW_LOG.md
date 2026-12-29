@@ -2431,3 +2431,34 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 本轮新增 1 项条件性 P3。恢复函数本身在持久化成功后具备幂等状态转换；既有启动恢复 P2 继续未修复。除此以外，未发现新的重复恢复、task UUID 误认领或自动重复执行路径。
 - 本轮为静态源代码与测试断言审查；没有运行 CI、Smoke Tests、模拟器、iPad 实机测试或重启 / 文件系统故障注入。未声称已实机复现。
 - 本轮仅追加审查日志；未修改应用源码、测试、工作流、main、分支名、PR 状态、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
+## 2026-12-29 续审批次（六十一）
+
+### 审查基线与范围
+
+- 写入前 PR #2 / feature branch HEAD：52362816de11cde17551b9d7ab01d7a10782b97e；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。PR head、branch ref、pull ref 一致，PR 为 Draft / Open / Unmerged。写入前审查日志 blob：9c09394f3c92660a2010a247bbeb2b9887159b36。
+- 相对应用代码 CI 基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 61 个提交、落后 0 个提交；唯一差异文件仍为本审查日志。
+- 本轮沿前置计划快照与任务账本之间的写入顺序，检查计划创建、缺失前置逐个入队、父 Mod 入队、应用重启后的计划/任务双 store 恢复，以及流程卡片是否提供补齐或关闭入口。仅追加本日志。
+
+### 跨 store 崩溃窗口核查
+
+- continueWithCurrentDownload() 与 queueMissingPrerequisitesAndCurrent() 均先调用 recordPrerequisiteDownloadPlan()。该方法先更新内存中的计划列表，再调用 persistPrerequisiteDownloadPlans()；后者将计划快照独立保存到 PrerequisiteDownloadPlanStore。只有返回后，调用方才调用 enqueuePreparedDownload() 写入 DownloadTaskStore。
+- queueMissingPrerequisitesAndCurrent() 的顺序是：先完成前置详情准备和第二次 resolver 检查；随后保存完整计划快照；再按缺失前置顺序逐项 enqueuePreparedDownload()；最后才 enqueuePreparedDownload(prompt.parent)。每条任务记录独立写入任务账本，计划快照与任务账本之间没有共同事务、跨文件 journal 或原子提交点。
+- 因此，若进程在计划保存成功、第一条任务记录写入之前退出，重启后计划文件可以存在，但对应前置与父任务均不存在。若进程在某条前置成功写入后、其余前置或父任务写入前退出，则计划快照仍描述完整依赖集合，而任务账本只含成功写入的部分条目。这里的“部分成功”是正常流程中的进程终止窗口，不要求先发生磁盘写入错误。
+- 启动时 loadApplicationState() 分别读取任务账本 / 执行 recoverAfterRelaunch()，再调用 loadPrerequisiteDownloadPlans() 读取计划快照；没有根据计划快照自动补入缺失任务，也没有通过任务账本反向重建缺失计划。queued 子任务随后会按既有启动恢复规则变为 interrupted；没有任务记录的计划项仍然只是计划中的静态条目。
+- WorkshopPrerequisiteDownloadPlanView.latestTask() 只从任务账本按 source + appID + PublishedFileID 查找任务。查不到时，已核实的缺失前置显示“尚未加入队列”，父任务为空时 overallStatus 显示“等待加入当前 Mod 任务”。因此，计划保存成功但尚无任何任务记录的重启状态不会伪装成已经排队或已经完成；但卡片也不会自动继续入队。
+- 该卡片没有专门的“继续准备 / 补齐队列”操作。其“收起本次流程”按钮仅在 parentTask?.status.isTerminal == true 时显示；parentTask 为 nil 的快照孤项无法从该卡片直接收起。用户可以返回原 Mod 详情重新执行前置检查，由新一轮 resolver 检查重建流程并替换相同 source / appID / PublishedFileID 的旧计划；这属于间接恢复，不是计划卡片自身的恢复入口。
+- 若只部分入队后进程退出，恢复后的计划会显示已存在任务的中断状态，缺失任务仍显示未加入；用户重新检查可重新判断已有排队 / 已完成项并补入剩余项。但旧的中断任务仍可能需要单独处理，父任务顺序风险已在 Round 60 记录，本轮不重复登记。
+
+### 与既有问题的关系：确认边界，不新增重复编号
+
+- **既有 P2「前置批量入队不是原子操作」**：已覆盖多个独立 taskStore.enqueue() 之间失败或退出会留下部分前置、父任务未入队的情况。本轮进一步确认，即使没有 I/O 错误，进程也可能在单个独立写入之间终止；已持久化的计划快照不会自动补齐任务。此为同一批量流程缺少事务 / 可恢复提交状态的延伸，不另立 P2 / P3。
+- **既有 P2「前置流程持久化错误未反馈」**：persistPrerequisiteDownloadPlans() 仍只设置 prerequisitePlanStoreError，recordPrerequisiteDownloadPlan() 不返回保存成败；调用方会继续入队。该错误字段在当前 UI 中没有展示。故计划存储写入失败时，当前会话仍可能有任务在执行，但重启后缺少对应计划分组。此为既有问题，本轮不重复登记。
+- 单项 store 的格式边界与文件校验测试不能替代跨 store 的 crash consistency。testPrerequisiteDownloadPlanStore 覆盖计划快照读写、容量、重复 ID、非法来源、互斥状态及非法内容；task store 测试覆盖任务状态 / FIFO / 恢复。未发现测试模拟“计划已保存、0 项任务入队”“若干前置已入队、父任务未入队”两种终止切点，并在新页面中断言显示与可恢复行为。
+- 本轮未发现计划快照与任务账本在正常完整执行中发生身份串线或自动重复下载的新独立路径。结论是跨 store 恢复不完整、需要用户重新进入原 Mod 发起新检查；不是证明任务记录或已下载文件丢失。
+
+### 本轮结论与执行边界
+
+- 本轮没有新增独立 P2 / P3；对既有批量入队非原子与计划保存错误两项 P2 补充了“进程在两次独立文件写入之间突然终止”的具体窗口，以及重启后计划卡片无直接继续 / 收起入口的 UI 表现。
+- 建议后续修复时将流程状态（计划 ID、各前置任务身份、父任务身份、准备/入队进度）作为可恢复 workflow journal；启动时先核对任务账本并幂等补齐缺失任务，或者提供明确的继续 / 放弃操作。若先落计划快照，保存失败必须阻止队列继续或显式标记未持久化。
+- 本轮为静态源码与现有测试断言审查；没有运行 CI、Smoke Tests、模拟器、iPad 实机或进程终止故障注入测试。未声称已实机复现。
+- 本轮仅追加审查日志；未修改应用源码、测试、工作流、main、分支名、PR 状态、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
