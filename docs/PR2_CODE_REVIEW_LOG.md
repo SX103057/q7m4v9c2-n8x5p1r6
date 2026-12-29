@@ -2368,3 +2368,33 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 当前工程没有 XCTest / UI 自动化目标；本轮为静态代码和调用路径审查，没有运行 Smoke Tests、CI、模拟器、iPad 实机或任务账本容量故障注入。
 - 未发现超出既有 P2 / P3 清单的独立新缺陷。上述子任务结果丢失仅作为既有任务账本回收 P3 的补充说明。
 - 本轮仅追加审查日志；未修改应用源码、测试、工作流、main、分支名、PR 状态、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
+## 2026-12-29 续审批次（五十九）
+
+### 审查基线与范围
+
+- 写入前 PR #2 / feature branch HEAD：a1e649df7a50d9df85469910a62008fa697107c3；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。PR head、branch ref、pull ref 一致，PR 为 Draft / Open / Unmerged。写入前审查日志 blob：12b5831ca41487246e6ba1f4d0967a474e5adca7。
+- 相对最后一次应用代码 CI 基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 59 个提交、落后 0 个提交；唯一差异仍为本审查日志。
+- 本轮检查前置准备失败、部分入队后的再次检查/重试、用户取消传播、队列 worker 收尾、任务状态转换及持久化失败后的恢复路径。只读审查，并与既有“批量入队非原子”“计划保存失败”和“启动恢复失败不重试”问题排重。
+
+### 取消和普通重试路径
+
+- UI 的“取消当前下载”只调用 activeTransferTask.cancel()；队列 worker 本身继续等待该 transfer 收尾，随后按 FIFO 读取下一条 queued task。executeQueuedTask() 将 Task cancellation / CancellationError / URLError.cancelled 标记为 cancelled；失败任务则标记 failed。对前置子任务取消或失败后仍继续尝试后续前置和父 Mod，是当前 UI 文案明确描述的行为，本轮未将其误判为取消整个依赖图。
+- DownloadTaskStore 只允许 queued → running / cancelled、running → completed / failed / cancelled / interrupted，以及 failed / cancelled / interrupted → queued。重试会递增 attempt 并更新 queueOrder，排到现有队列末尾；不会复用已完成状态直接启动，也不会更换原 task UUID / 来源身份。现有 testDownloadTaskStore 覆盖状态转换、取消、FIFO 与重试顺序。
+- queueMissingPrerequisitesAndCurrent() 在开始入队前先准备缺失前置；开始入队后逐个独立保存前置，最后加入父 Mod。中途写入失败不会回滚已入队项；这属于早已登记的 P2“前置批量入队不是原子操作”。计划持久化错误仍只记录到 prerequisitePlanStoreError、但不会可靠地阻止后续入队，也属于既有 P2。本轮不重复登记。
+
+### 新增条件性 P3 — 重试状态已提交、随后账本读取失败时，任务会留在 queued 且本会话没有恢复入口
+
+- ContentView.retryDownloadTask() 的顺序为：先调用 taskStore.transition(id:to:.queued) 持久化重试状态；再调用 taskStore.load() 刷新 downloadTasks；只有两步均成功才清除 taskStoreError 并调用 startQueueWorker()。catch 分支只显示错误，不重新读取任务账本，也不启动 worker。
+- 因此，如果第一次 transition 已成功写入磁盘，但紧随其后的 taskStore.load() 遇到一次性读取错误，磁盘记录已经是 queued，而当前内存中的 downloadTasks 仍保留点击前的 failed / cancelled / interrupted 状态。界面仍显示旧的“从头重试”按钮，且没有独立的任务账本刷新 / 重新启动队列入口。
+- 用户再次点击该按钮时，transition() 会重新读取磁盘，发现状态已经是 queued；queued → queued 不在 isAllowedTransition() 中，因而返回 invalidTransition。catch 再次只显示错误，仍不会调用 startQueueWorker()。任务记录既不能通过当前 UI 的删除操作移除（remove() 只接受 failed / cancelled / interrupted），也不会由下载历史列表的 .refreshable 刷新，因为该刷新只调用 loadDownloadHistory()。
+- 在没有其他下载入队的情况下，activeDownloadTask 已结束且没有 worker 会继续消费该 queued 任务。后续成功入队一个新任务会调用 startQueueWorker() 并可能顺带消费它；或者重启应用后 recoverAfterRelaunch() 会把遗留 queued 任务改为 interrupted，再由用户重试。因此此问题会使任务在当前会话中卡住，需要额外动作恢复，但没有证据表明它会删除已下载文件或破坏任务身份。
+- 同一层队列也有相关边界：若 executeQueuedTask() 最初的 queued → running 状态写入失败，catch 分支仍尝试把记录转换为 failed；由于 queued → failed 不允许，该次状态更新也会失败并设置 taskStoreError，drainDownloadQueue() 随后停止。磁盘中的 queued 项只能等待后续 worker 重新启动或启动恢复转换为 interrupted。该路径与上述重试后读失败都说明状态 I/O 失败后缺少本会话任务账本重新协调入口；本轮作为同一 P3 的次级触发条件记录。
+- 定级 P3（条件性）：需要任务账本的某次读写出现短暂 I/O 故障，正常存储路径不受影响；但一旦命中，已有持久化状态与 UI 状态分离，当前重试操作无法自行恢复。建议将“状态变更成功 + 刷新失败”区分为已提交状态，并在下一次可读时重新协调 / 启动 worker；同时为 worker 开始时的 queued → running 失败保留 queued 状态而不再尝试非法 queued → failed 转换。
+- 现有 testDownloadTaskStore 覆盖 Store 层状态转换与 FIFO，但没有覆盖 ContentView.retryDownloadTask() 中 transition 成功、随后的 load 失败这一两阶段故障，也没有测试 queued → running 写入失败后是否能在本会话重新恢复队列。当前工程没有 XCTest / UI 自动化目标；本轮未运行 Smoke Tests 或故障注入。
+
+### 本轮结论与执行边界
+
+- 未发现新的来源身份串线、取消误标完成、取消当前任务误删除后续队列项，或重试时旧 task UUID / Steam branch / manifest 选择丢失。
+- 新增 1 项条件性 P3：状态转换已提交但后续账本刷新失败时，UI 与磁盘任务状态分离，队列 worker 不会在本会话自动恢复。它不同于既有批量入队部分成功，也不同于应用启动时 didRestoreTaskState 过早置位的历史恢复 P2。
+- 本轮为静态源代码、现有 Smoke Test 注册和历史审查记录核对；没有运行 CI、模拟器、iPad 实机测试、I/O 故障注入或网络取消实验。该发现是从明确的调用顺序与状态转换表推导，不声称已实机复现。
+- 本轮仅追加审查日志；未修改应用源码、测试、工作流、main、分支名、PR 状态、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
