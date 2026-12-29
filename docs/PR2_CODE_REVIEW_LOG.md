@@ -2278,3 +2278,35 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 现有测试没有直接构造两条不同历史记录引用同一相对路径的冲突 fixture；这一缺口属于此前已登记的跨记录路径所有权 P3 的测试范围，不是新缺陷。
 - 本批没有运行 CI、模拟器或 iPad 实机测试，也没有注入并发历史写入、同路径冲突或重试中进程终止故障。结论仅限静态调用链和测试断言检查。
 - 本批仅追加审查日志；没有修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
+
+
+## 2026-12-29 续审批次（五十六）
+
+### 审查基线与范围
+
+- PR #2 写入前 HEAD：a06c6d690ece3ac6e6b58a6ab6e5c9aeb9099ec3；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。PR 为 Draft / Open / Unmerged，PR head、分支 ref 与预期 HEAD 一致。
+- 相对最后一次应用代码测试基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 56 个提交、落后 0 个提交；对比差异仅为审查日志。
+- 本轮检查 DownloadHistoryStore / DownloadTaskStore 的整表读改写、原子保存、删除 journal 重放、ContentView 的历史刷新 / 删除 / 任务更新入口，以及 SwiftUI Scene / actor 隔离。目标是确认是否存在当前生产路径可达的并发覆盖、journal 与新记录交错，或任务 UI 状态与持久化状态静默分离。仅追加审查日志。
+
+### 存储读改写与执行器隔离
+
+- DownloadHistoryStore 与 DownloadTaskStore 都是无内部锁的值类型；load / record / remove / transition / enqueue 等方法通过读取完整 JSON 数组、在内存修改、再用 Data.write(options: .atomic) 替换整个文件。原子写入避免读者看到半写入的 JSON，但它本身不提供跨调用实例 / 跨进程的读改写互斥；两个真正并发的独立写入者若各自从同一旧快照开始，理论上仍可能互相覆盖更新。
+- 当前代码中的历史写入来自 SteamAnonymousDownloadTaskHandler 与 SupplyStationDownloadTaskHandler；协议、两个 handler 和 DownloadTaskExecutor 均标记为 @MainActor。历史读取和删除入口位于 ContentView 的 onAppear / refreshable / UI 操作；任务账本读取、入队、转换、删除和启动恢复也由 ContentView 的 UI 操作与 @MainActor queue worker 调用。
+- 上述 store 方法均为同步函数；其整段 read → modify → atomic save，及 history journal 的写入 → 文件删除 → index save → journal clear 过程内部没有 await。当前已发现的生产调用点因此在同一主 actor 上串行执行，不会在这些同步事务中途切换到另一个同 actor 的 store 调用。下载网络 await 发生在任务执行过程的外层；真正 record() 时会重新 load() 并再次检查 capacity，而不是只依赖下载开始前的 ensureCanRecord() 预检。
+- ContentView 的任务队列 worker 和 executeQueuedTask() 显式标记 @MainActor；startQueueWorker() 通过 activeDownloadTask 防止同一 ContentView 实例重复启动 worker。handler 在网络 await 前后仍保持 @MainActor 隔离，historyStore.record() 是文件发布完成后的同步提交步骤。
+- ContentView.updateDownloadTask() 先调用 taskStore.transition() 持久化状态，再 reload() 更新 UI；任一步失败都会设置 taskStoreError。队列在 transfer 返回后检测到该错误会停止继续 drain，不会把存储失败当作成功并无提示地推进下一任务。若 transition 的原子写入已成功、紧随其后的 reload 暂时失败，磁盘状态仍已提交，UI 会显示状态错误；下一次成功读取或重启恢复可重新取得持久化状态。该路径属于可见错误，不构成本轮新增的静默状态丢失问题。
+- historyStore.load() 先读取索引，再读取 pending-deletion journal；若 journal 存在，则完成受限删除事务、更新索引并再次读取索引后才返回。record() 先调用 load()（因此会先完成待处理删除）再追加新 entry；remove() 也先调用 load()，再持久化本次删除意图。当前同步主 actor 调用之间没有可观察到的 journal / record 交错窗口。
+- 已知“跨调用实例缺少统一文件锁”仍是存储类型本身的防御性限制：若未来有非 MainActor 后台写入者、应用扩展、额外进程或新的并发调用入口，完整 JSON read-modify-write 可能发生 lost update；journal 多阶段操作也需要共享互斥。当前没有找到这类第二写入者的生产调用路径，因此本轮不把既有风险重复登记为新缺陷，也不声称存储层已具备跨进程安全性。
+
+### 多窗口路径专项核对
+
+- App 入口确实使用 SwiftUI WindowGroup，并且每个 ContentView 实例有独立的 @State didRestoreTaskState / activeDownloadTask；若同时存在多个 scene，各实例各自 onAppear 调用 recoverAfterRelaunch()，就可能把另一实例正在执行的 running / queued 任务误判为上次进程退出后遗留任务。这条触发条件值得检查，但不能只凭 WindowGroup 认定当前 iPad app 已启用多窗口。
+- 当前目标在 iOS 16、iPhone/iPad 构建中使用显式 WorkshopDownloader/Info.plist，且 project.pbxproj 将 GENERATE_INFOPLIST_FILE 设为 NO。该 Info.plist 没有 UIApplicationSceneManifest / UIApplicationSupportsMultipleScenes；Apple 文档说明 iPadOS 同时多窗口需要 UIApplicationSupportsMultipleScenes=true。因此当前配置没有启用 iPad 多窗口，本轮不将“第二个 ContentView scene 运行启动恢复”登记为现存可达缺陷。
+- 若未来明确启用多窗口，必须把恢复流程提升为应用级单次协调，而非每个 ContentView scene 各自运行；并应共享唯一任务 worker，或显式让 scene 只观察账本、不执行全局启动恢复。该建议是未来启用多窗口时的验收条件，不代表当前已触发。
+
+### 本轮结论与测试边界
+
+- 当前生产调用点未发现可达的同步 store 写入并发、history journal 重放与 record 交错、或任务状态写入失败后被静默忽略的新缺陷。
+- 现有 store 仍没有跨进程文件锁 / 事务协调；此防御性边界此前已有记录，本轮只确认当前主 actor 调用路径。历史刷新恢复后未同步协调 completed task / ZIP registry 的既有 P3 仍然存在，本轮不重复登记。
+- 本批为静态源代码和调用路径审查；没有运行 CI、模拟器、iPad 实机测试、并发压力测试或故障注入。没有实证结论声称覆盖多进程并发场景。
+- 本批仅追加审查日志；未修改应用源码、测试、工作流、main、分支名、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
