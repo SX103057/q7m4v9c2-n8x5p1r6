@@ -2398,3 +2398,36 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 新增 1 项条件性 P3：状态转换已提交但后续账本刷新失败时，UI 与磁盘任务状态分离，队列 worker 不会在本会话自动恢复。它不同于既有批量入队部分成功，也不同于应用启动时 didRestoreTaskState 过早置位的历史恢复 P2。
 - 本轮为静态源代码、现有 Smoke Test 注册和历史审查记录核对；没有运行 CI、模拟器、iPad 实机测试、I/O 故障注入或网络取消实验。该发现是从明确的调用顺序与状态转换表推导，不声称已实机复现。
 - 本轮仅追加审查日志；未修改应用源码、测试、工作流、main、分支名、PR 状态、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
+## 2026-12-29 续审批次（六十）
+
+### 审查基线与范围
+
+- 写入前 PR #2 / feature branch HEAD：cee0021cdb86537984ef31c78b6c1e560a8f079e；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。PR head、branch ref、pull ref 一致，PR 为 Draft / Open / Unmerged。写入前审查日志 blob：ea6b98fe43950a2153b6e6c0304513b35fd734e4。
+- 相对应用代码 CI 基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 60 个提交、落后 0 个提交；唯一差异文件仍为本审查日志。
+- 本轮复核 recoverAfterRelaunch() 的重复调用行为、queued/running 任务的启动恢复、部分前置流程重启后的状态，以及用户逐条重试父 Mod / 前置 Mod 时全局 FIFO 是否仍保持依赖顺序。只追加审查日志。
+
+### 恢复幂等性核查：存储层未发现新的独立问题
+
+- DownloadTaskStore.recoverAfterRelaunch() 只修改 queued 与 running：queued 统一变为 interrupted；running 只有在历史中存在精确 task UUID + source + sourceItemID + AppID + PublishedFileID 匹配时才变为 completed，否则变为 interrupted。completed / failed / cancelled / interrupted 在后续调用中不再改写。
+- recoverAfterRelaunch() 对发生变化的整份任务记录调用 save()；save() 编码完整账本并使用 Data.write(options: .atomic)。成功提交后再次调用恢复函数，终态状态保持不变；若保存失败，则函数抛错，原子写入不会把部分 JSON 作为有效账本提交，下一次启动仍可基于磁盘旧状态重新尝试。未发现同一份有效账本重复恢复会反复递增 attempt、重排 queueOrder 或反复覆盖终态错误的路径。
+- 这不消除既有 ContentView 启动协调 P2：loadApplicationState() 在 recover 成功前设置 didRestoreTaskState；历史读取失败时以空 history 执行恢复，recover / 后续协调失败也不会在同一 ContentView 生命周期自动重试。该错误发生在应用层恢复触发与历史证明可用性，不是 recoverAfterRelaunch() 成功后的幂等性问题，本轮不重复登记。
+- 现有测试 testDownloadTaskStore / testDownloadTaskCompletionRecovery 覆盖 queued/running 恢复、精确历史匹配、重复任务和跨来源排除；未覆盖完整 ContentView 重启流程，也没有显式调用两次 recoverAfterRelaunch() 验证无变化或注入 save() 故障。本轮未运行 Smoke Tests 或故障注入。
+
+### 新增条件性 P3 — 重启后逐条重试依赖流程时，父 Mod 可以先于尚未重试的前置执行
+
+- 依赖流程正常入队时，queueMissingPrerequisitesAndCurrent() 先逐项加入缺失前置，最后才加入父 Mod；queueOrder 因此初始表示“前置在前、父 Mod 在后”。流程卡片也明确说明“先处理缺失前置，再尝试下载当前 Mod”。
+- 应用重启时，recoverAfterRelaunch() 会把尚未完成的 queued 任务，以及没有精确完成历史证明的 running 任务都改为 interrupted。它不会把整个 prerequisite plan 作为一个恢复单元重新排队，也不会在 task record 中保留不可拆分的父子重试约束。
+- 任务状态列表对每一条 failed / cancelled / interrupted 任务都提供相同的“从头重试”按钮。retryDownloadTask() 不检查该记录是否为 prerequisite plan 的父任务，也不检查该计划是否还有未完成前置；它只将所选任务改回 queued，然后立即调用 startQueueWorker()。没有依赖组重试入口或父任务重试前置条件。
+- 每次 failed / cancelled / interrupted → queued 转换都会把该记录的 queueOrder 设为当前账本最大值加一；nextQueuedTask() 随后选择 queueOrder 最小的 queued 任务。因此，如果应用关闭前某个前置正在 running、父 Mod 仍 queued，重启后两者都变成 interrupted，用户先点击父 Mod 的“从头重试”，父 Mod 会先成为唯一 queued 任务并立即开始执行；尚未重试的前置仍为 interrupted，不会阻止父 Mod。
+- 同样，即使用户准备依次重试多个任务，队列顺序也由用户点击顺序决定，而不是原始依赖顺序。父 Mod 的任务记录仍携带原 source / AppID / PublishedFileID，但执行器会直接执行这个任务，不会在每次 task retry 前自动重新展开 RequiredItems。
+- 该路径要求存在一个已建立的依赖计划、应用在前置 / 父任务未全部完成时退出，并且用户从任务状态列表先重试父 Mod；不是说每次重启都会自动错误下载，也不会破坏 task UUID 或删除文件。但它可能使当前 Mod 在前置尚未下载完成前就开始执行，直接违背流程卡片承诺的执行顺序。
+- 定级 P3（条件性）：重启恢复把同一依赖流程拆成独立 interrupted 任务，逐条重试接口又允许父任务先入队并启动。建议将依赖组作为恢复 / 重试单位，按持久化计划恢复未完成前置并把父任务排在所有必需前置之后；或在父任务重试前重新解析并验证前置状态，确保未完成依赖不会被绕过。
+- 现有 testDownloadTaskStore 仅覆盖通用任务 FIFO 和单条任务 retry 会移至队尾；testDownloadTaskCompletionRecovery 验证运行中任务的历史认领，没有构造“父任务 + 前置任务 → 重启全部 interrupted → 父任务先重试”的依赖流程 fixture。当前没有 SwiftUI UI 自动化目标，本轮未运行设备测试。
+
+### 已有问题排重与本轮结论
+
+- 不重复登记 P2“前置批量入队非原子”：本轮新问题发生在整个批次已按依赖顺序写入成功后，因进程重启而所有未完任务转为 interrupted，再由用户逐条重试时顺序可被打乱；不是入队循环中途写失败。
+- 不重复登记 Round 59 P3“状态转换已提交但随后 load 失败，当前会话没有队列恢复入口”：该问题由 I/O 失败造成磁盘 / 内存状态分离；本轮即使任务账本读写全部成功，也可由用户先重试父 Mod 触发错误依赖顺序。
+- 本轮新增 1 项条件性 P3。恢复函数本身在持久化成功后具备幂等状态转换；既有启动恢复 P2 继续未修复。除此以外，未发现新的重复恢复、task UUID 误认领或自动重复执行路径。
+- 本轮为静态源代码与测试断言审查；没有运行 CI、Smoke Tests、模拟器、iPad 实机测试或重启 / 文件系统故障注入。未声称已实机复现。
+- 本轮仅追加审查日志；未修改应用源码、测试、工作流、main、分支名、PR 状态、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
