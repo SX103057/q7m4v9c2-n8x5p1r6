@@ -2552,3 +2552,25 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 本轮没有发现新的独立 P2 / P3。详情请求 catch 分支缺少身份检查、AppID 切换未取消版本解析，都作为既有异步生命周期 P3 的补充证据；Supply Station 路径具有身份保护；候选 sheet 快速重复点击受同步 prerequisiteCheckingKey 门闩限制。
 - 本轮为静态源码与测试断言审查；没有运行 CI、Smoke Tests、模拟器、iPad 实机或 SwiftUI 自动化。未声称已复现页面关闭后的迟到结果。
 - 本轮仅追加审查日志；未修改应用源码、测试、工作流、main、分支名、PR 状态、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
+
+
+## 2026-12-29 续审批次（六十五）
+
+### 审查基线与范围
+
+- 写入前 PR #2 / feature branch HEAD：860c28a7a725b61067ffb7f50bb40463c8c440d8；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。PR head、branch ref、pull ref 一致，PR 为 Draft / Open / Unmerged。写入前审查日志 blob：ad81b586866c1aad5a0851236c595c5cb59d2b35。
+- 相对应用代码 CI 基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 65 个提交、落后 0 个提交；唯一差异文件仍为本审查日志。
+- 本轮检查 Steam 手动 ID 查询、Steam 浏览行详情查询、补给站目录详情查询、来源切换器、两个详情 sheet 的呈现状态，以及各自的 in-flight 标志与 defer 释放时机。仅追加本日志。
+
+### 新增条件性 P3 — Steam 与补给站详情查询之间没有全局互斥
+
+- ContentView 的“内容来源” Picker 位于第 408–418 行；它只有 pickerStyle 与 onChange，没有按 isLookingUp / isLookingUpSupplyStation 禁用。AppID TextField 第 420–423 行虽然在任一详情查询期间都会禁用，但这不阻止用户切换 Steam / 补给站来源。
+- Steam 浏览行“查看”按钮第 593–603 行仅检查 isBrowsing 与 isLookingUp；补给站行“查看”按钮第 782–786 行仅检查 isBrowsingSupplyStation 与 isLookingUpSupplyStation。两个入口没有检查另一来源是否正在详情查询。
+- lookupItem(appID:publishedFileID:preferredSummary:) 第 2793–2812 行只以 !isLookingUp 作为入口门闩；lookupSupplyStationItem(_:) 第 2663–2679 行只以 !isLookingUpSupplyStation 作为门闩。两者均为 @MainActor 方法，并在各自第一次网络 await 之前同步设置自己的状态，因此同一来源内的重复入口会被拦截；但两个独立布尔值并不构成跨来源互斥。
+- 可达路径：用户通过手动 ID 按钮（第 516–529 行）启动 Steam 查询，而该 PublishedFileID 当前不在 browseItems 中时，lookupItem() 会令 itemDetails = nil，且 presentsBrowseSummaryImmediately 为 false；网络请求等待期间，“内容来源” Picker 仍可切换。随后用户切换到补给站并点击已显示目录行的“查看”，lookupSupplyStationItem() 会先把目录摘要写入 supplyStationDetails（第 2674–2679 行），立即打开补给站详情 sheet，再异步请求完整详情。若 Steam 手动查询在补给站详情 sheet 仍打开时返回，Steam 成功分支因 presentsBrowseSummaryImmediately 为 false 而不执行浏览摘要身份检查，直接将 resolvedDetails 写入 itemDetails（第 2841–2857 行）。因此两个独立 sheet 的 item 状态可能同时为非 nil。
+- itemDetails、steamWorkshopVersionSelection 与 supplyStationDetails 分别绑定第 212、235、320 行的独立 sheet modifier。当前没有全局活动详情请求身份或统一 sheet presentation 状态；上述时间交错可能使另一个来源的详情 sheet 等待当前 sheet 关闭后再出现，或形成难以预期的连续弹窗。静态代码已确认两个请求可并行进入及两个 sheet 状态可同时写入；具体 SwiftUI 呈现顺序和用户可见表现尚未通过 UI 自动化或实机验证，因此定为条件性 P3，而非声称已复现。
+- 这与 Round 64 的“单个 Steam 详情请求在 sheet 关闭后仍写入迟到结果”不同：Round 64 是同来源请求缺少 sheet 生命周期身份保护；本轮是来源切换期间两个不同来源的独立门闩允许同时运行，并竞争两个 sheet 的展示状态。也不同于同一来源重复查询；两个入口各自的 MainActor 布尔门闩和 defer 释放逻辑本身没有发现交叉清零问题。
+- 建议：用一个跨来源共享的详情查询锁 / active lookup identity；或者在 isLookingUp || isLookingUpSupplyStation 为 true 时禁用来源 Picker，并让两个详情入口都检查该全局状态。若允许后台查询，则结果发布前应验证来源仍是当前来源、请求身份仍有效且没有另一个详情 sheet 正在展示；用户关闭或切换来源后应取消请求或丢弃其 UI 结果。
+- 本轮未发现两个独立 defer 会互相清除忙碌状态：Steam 查询只清除 isLookingUp，补给站查询只清除 isLookingUpSupplyStation；由于同来源入口在首次 await 前设置门闩，同来源重叠查询不会进入。本项缺少 ContentView 级跨来源重叠 / 多 sheet 生命周期自动化覆盖。
+- 本轮为静态源码和现有测试结构审查；未运行 CI、Smoke Tests、模拟器、iPad 实机或 SwiftUI UI 自动化。没有声称已实机复现双 sheet 竞态。
+- 本轮仅追加审查日志；未修改应用源码、测试、工作流、main、分支名、PR 状态、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
