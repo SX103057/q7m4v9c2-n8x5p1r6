@@ -2338,3 +2338,33 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - testDownloadHistoryDeletionRecovery 覆盖 Store 层 journal 重放；testDownloadArchiveExportRegistry 与 testDownloadArchiveExporter 分别覆盖 registry 和 ZIP 结构 / 完整性。现有测试没有覆盖 ContentView 的“删除失败 → 刷新恢复 → completed task 与 ZIP registry 清理”跨组件流程，仍是已知测试缺口。
 - 本轮为静态源代码和调用路径复核，没有运行 CI、模拟器、iPad 实机测试、文件系统故障注入或 UI 自动化。没有把历史 CI 成功误称为本轮回归测试。
 - 本轮仅追加审查日志；不修改应用源码、测试、工作流、main、分支名、PR 状态、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
+## 2026-12-29 续审批次（五十八）
+
+### 审查基线与范围
+
+- 写入前 PR #2 / feature branch HEAD：3ad662cdeda7ed332896bd869d128a384d358f9c；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。PR head、branch ref、pull ref 一致，PR 为 Draft / Open / Unmerged。写入前审查日志 blob：bc9d9d90ea0aa03b9bbdc21a27503d9f34b18616。
+- 相对应用代码 CI 基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 58 个提交、落后 0 个提交；唯一差异文件仍是审查日志。
+- 本轮检查前置依赖图准备、批量入队、计划快照创建/恢复、任务身份关联、流程卡片状态计算，以及任务容量回收后是否能准确反映前置结果。仅追加本日志。
+
+### 入队与身份关联核查
+
+- DownloadPrerequisiteResolver 在排队前按 source + appID + publishedFileID 匹配历史和 queued/running 任务；Steam 与 Supply Station 的同 ID 条目仍按来源隔离。preparePrerequisiteDownload() 对 Supply Station 前置重新请求同一来源 descriptor，对 Steam 前置重新获取 Steam details 并选择可用下载方式。
+- queueMissingPrerequisitesAndCurrent() 在网络准备阶段完成后重新执行 resolver，避免把准备期间刚完成或刚排队的前置重复入队；再按依赖图顺序加入缺失前置，最后加入父 Mod。队列任务写入是同步 MainActor 调用，当前循环没有 await，因此 worker 不会在这段同步批量入队循环中途抢先执行。
+- 本轮未发现新的 source / appID / PublishedFileID 身份串线，也没有发现正常调用路径把一个来源的前置 descriptor 用作另一来源下载授权。
+- 批量入队仍然是多个独立 taskStore.enqueue()，中途失败不会回滚已成功入队的前置；这是此前已登记的非原子批量入队问题，本轮不重复编号。前置计划持久化失败后仍继续入队、且错误没有形成可靠用户提示的问题，也属于此前已登记的计划持久化错误处理问题。
+
+### 既有 P3 补充：任务账本回收会丢失前置子任务结果
+
+- WorkshopPrerequisiteDownloadPlanView 只接收 plan、tasks 和下载进度，不接收 downloadHistory。latestTask() 按 source + appID + publishedFileID 从任务账本查找最新记录；rowStatus() 在未命中本地可用快照 / 跳过 / 未核实分支后，只能根据该任务记录显示排队、下载、完成、失败、取消或中断。任务记录缺失时，已核实计划会显示“尚未加入队列”。
+- DownloadTaskStore.enqueue() 到达 maximumEntries 时，可自动回收失败、取消、中断任务，以及没有 history-warning 的 completed 任务。回收只删除任务账本记录，不删除 DownloadHistoryStore 历史记录或下载文件。
+- 因此，当某前置子任务已经成功下载并写入历史，但其 completed task record 后来因任务容量压力被回收时，若该项目创建计划时并不在 locallyAvailableIDs 快照中，流程卡片将失去其成功状态，并可能退回“尚未加入队列”。同理，失败的前置任务记录被回收后，hasFailedPrerequisite() 不再能识别该失败；父 Mod 即使随后完成，流程摘要也可能不再显示“有前置未完成”。
+- 该情形要求任务账本达到容量压力，并且前置任务的终态记录被回收；它不会删除已下载文件或历史，也不代表下载本身失败。它会使仍显示的流程卡片丢失前置完成/失败结果，可能误导用户对整个依赖流程的判断。
+- 这与审查日志早期已登记的“任务记录被回收后，前置流程卡片失去终态状态”的根因相同：计划没有持久化各个前置任务的 task UUID / attempt / 最终结果，也没有在流程视图中以历史条目补足已完成状态。本轮仅补充子任务状态行和失败摘要的影响范围，不重复登记新的 P3。
+- 既有的 locallyAvailableIDs 静态快照、10 项计划淘汰、依赖图 100 项与任务账本 100 条不匹配，均再次确认仍未修复；它们彼此影响不同，但都已有独立记录，本轮不重复编号。
+
+### 测试覆盖与结论
+
+- 已检查 testDownloadPrerequisiteResolver、testPrerequisiteDownloadPlanStore、testDownloadTaskStore、testDownloadTaskCompletionRecovery 与 testCompletedTaskHistoryMatchesSource 的调用注册和相关断言。现有测试分别覆盖 resolver 的本地/排队判定、计划存储约束、任务容量回收与任务恢复，但没有 ContentView 流程卡片集成测试验证“前置任务终态记录被回收后，仍能通过历史/持久化结果恢复状态”。
+- 当前工程没有 XCTest / UI 自动化目标；本轮为静态代码和调用路径审查，没有运行 Smoke Tests、CI、模拟器、iPad 实机或任务账本容量故障注入。
+- 未发现超出既有 P2 / P3 清单的独立新缺陷。上述子任务结果丢失仅作为既有任务账本回收 P3 的补充说明。
+- 本轮仅追加审查日志；未修改应用源码、测试、工作流、main、分支名、PR 状态、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
