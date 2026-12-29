@@ -2462,3 +2462,36 @@ Steam 的 PublishedFileDetails protobuf schema 将 consumer_appid 定义为 uint
 - 建议后续修复时将流程状态（计划 ID、各前置任务身份、父任务身份、准备/入队进度）作为可恢复 workflow journal；启动时先核对任务账本并幂等补齐缺失任务，或者提供明确的继续 / 放弃操作。若先落计划快照，保存失败必须阻止队列继续或显式标记未持久化。
 - 本轮为静态源码与现有测试断言审查；没有运行 CI、Smoke Tests、模拟器、iPad 实机或进程终止故障注入测试。未声称已实机复现。
 - 本轮仅追加审查日志；未修改应用源码、测试、工作流、main、分支名、PR 状态、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
+## 2026-12-29 续审批次（六十二）
+
+### 审查基线与范围
+
+- 写入前 PR #2 / feature branch HEAD：ffdd3840ffbfa1656e3fdd65fb773e95d867dced；base/main：f01900b5d8be74e34fc3ac2f611a430ef0d77e97。PR head、branch ref、pull ref 一致，PR 为 Draft / Open / Unmerged。写入前审查日志 blob：0026e1a2e41328e816bbb4ddd0073a56562ddd94。
+- 相对应用代码 CI 基线 0e52ecb5fdde4a0b2f85b082380b4f7eebdafbf9，分支领先 62 个提交、落后 0 个提交；唯一差异文件仍为本审查日志。
+- 本轮检查同一个前置 Mod 被多个父 Mod 共同依赖时的去重、来源限定、计划卡片状态映射、任务失败/取消/完成、任务记录容量回收及下载历史删除后的同步行为。重点排查跨计划状态串线或一个计划错误影响另一个计划。仅追加本日志。
+
+### 多计划共享前置：身份与活动状态复用符合当前设计
+
+- DownloadPrerequisiteResolver.resolve() 对历史和 queued/running 任务的判断使用 source + appID + publishedFileID。相同来源、AppID 和 PublishedFileID 的依赖项被认为是同一 Workshop 条目；Steam 与 Supply Station 即使 AppID / PublishedFileID 相同，也不会共享另一来源的历史或活动任务。
+- queueMissingPrerequisitesAndCurrent() 在网络准备阶段后重新运行 resolver。若某前置已被另一个计划的任务加入队列，latestResolution.queuedItems 会包含该项；当前计划不会再次把它放入 missingItems。enqueuePreparedDownload() 又会在写入新任务前检查同一来源身份的 queued/running 记录，因此两个父计划共享一条活动前置任务，而不是正常路径中各自重复下载一份。
+- 第二个计划保存时，将 queued 项从 locallyAvailableIDs 中排除；计划卡片的 latestTask(for:) 再按相同 source + appID + publishedFileID 读取共享的任务记录。因此共享前置处于 queued / running / completed / failed / cancelled / interrupted 时，多个计划会显示同一条任务的当前状态。这与“同一前置只需处理一次”的流程语义一致。
+- 若共享前置任务失败或取消，任务记录仍存在时，所有引用它的计划都显示失败 / 取消；任务重试后状态转换作用于同一 task UUID，所有计划会同步显示新的 attempt 状态。没有发现某一个计划的失败会把共享任务记录单独改写为另一个计划的状态，或跨 Steam / Supply Station 认领同一任务。
+- 同一个条目同时作为一个计划的父 Mod、另一个计划的前置时，prerequisitePlanParent() 只为该任务选取以它为父项的计划生成该父流程完成摘要；isTrackedPrerequisiteTask() 仍能识别其他计划对该条目的依赖，且各计划卡片均通过任务身份读取最新状态。未发现因此覆盖或错误归属任务记录的独立路径。
+
+### 终态记录丢失后的共享计划状态
+
+- WorkshopPrerequisiteDownloadPlanView.latestTask() 只接收 plan 与 task records，并按 source + appID + publishedFileID 找最新任务；视图没有接收 DownloadHistoryEntry。ContentView.latestTaskRecord() 与 prerequisitePlanResultMessage() 同样只从当前 downloadTasks 查任务状态。
+- DownloadTaskStore.enqueue() 在容量达到上限时可淘汰失败、取消、中断任务，以及没有 history-write warning 的 completed 任务。任务记录被淘汰后不会删除 DownloadHistoryStore 的成功历史或文件，但所有引用该前置的计划都会同时查不到该任务记录。
+- 删除成功历史时，ContentView.reconcileCompletedTasksWithHistory() 会移除不再有历史依据的 completed task record；历史删除 journal 在刷新中恢复时未同步完成任务 / 导出 ZIP 协调的既有 P3 也仍在。对于计划创建时没有将该 ID 写入 locallyAvailableIDs 的共享前置，一旦其 completed task record 被淘汰或因历史删除被协调移除，所有计划卡片都会失去该前置的完成状态；当前计划视图不从仍存在的历史行重新验证。
+- 因此共享前置本身没有发生身份串线，但共享依赖意味着同一任务记录的终态状态是多个计划共同依赖的单一状态来源。该记录一旦回收，多个计划会同时退回“尚未加入队列”，而不是显示“曾经完成”或根据现存历史重新判断。这是此前已登记“任务账本回收导致前置子任务结果丢失”P3 的同一根因，不另立新编号。
+- 如果用户明确删除共享前置的成功历史及其文件，所有引用该前置的计划均应重新判断为本地缺失；当前计划里的 locallyAvailableIDs 是创建时快照，仍可能显示“此前已下载，文件存在”。此行为属于既有 P3“本地可用状态快照不会随历史/文件删除刷新”，不是共享任务映射新缺陷。
+- 任务记录被回收或历史项被删除后，若随后重新建立新任务记录，卡片只读取 updatedAt 最新的任务。当前未发现仍存留的旧终态任务会覆盖新任务的正常顺序；但缺少历史回看意味着计划不能可靠地区分“从未入队”“曾经完成后被删除”和“终态记录被容量回收”三种情况。
+
+### 测试覆盖核对与排重
+
+- testDownloadPrerequisiteResolver 覆盖单个计划中的已安装历史、同来源 queued 任务、不同 AppID / source 不匹配、重复 PublishedFileID，以及文件路径失效后的重新判定；没有直接覆盖两个不同父计划同时引用同一个 child 并验证它们共享状态。
+- testDownloadTaskStore 覆盖任务容量回收、活动任务保护与终态状态转换；testDownloadTaskCompletionRecovery 覆盖 task UUID / source / Workshop identity 的精确历史匹配；但没有跨计划共享 child、任务终态被回收后用 history 恢复多个计划 UI 状态的集成测试。
+- 早期审查已明确记录：计划没有持久化各个前置任务的 task UUID / attempt / 最终结果，流程视图也没有以 history 补足已完成状态；任务账本终态记录回收会使计划丢失子任务结果。本轮进一步确认多个共享前置计划会共同受到该状态来源丢失影响，不重复编号。
+- 本轮没有发现新的独立 P2 / P3。当前的共享去重、同源身份映射和多个计划读取同一任务状态符合设计；风险限于此前已登记的任务终态回收 / 历史状态同步问题。
+- 本轮为静态代码与测试断言审查；没有运行 CI、Smoke Tests、模拟器、iPad 实机或任务容量 / 历史删除故障注入。未声称已实机复现。
+- 本轮仅追加审查日志；未修改应用源码、测试、工作流、main、分支名、PR 状态、仓库权限或可见性。PR #2 保持 Draft / Open / Unmerged。
